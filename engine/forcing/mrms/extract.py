@@ -20,6 +20,7 @@ import pandas as pd
 
 from runoff.mrms import (
     load_hydrofabric,
+    load_gauge_divide_map,
     build_crosswalk,
     build_manifest,
     build_fractional_crosswalk,
@@ -52,6 +53,13 @@ TAG_SUFFIX = ''
 #   None = default path set in runoff config.
 CACHE_DIR = None
 
+# dMG topology.json (see engine/geo/extract_hf.py), used for each gauge's
+# corrected seed catchment instead of events.csv's own gage_cat-id (a
+# nearest-flowpath spatial snap that can pick the wrong catchment at a
+# confluence -- see load_gauge_divide_map's docstring).
+#   None = CACHE_DIR.parent / 'topology.json' (extract_hf.py's OUTPUT_DIR default).
+TOPOLOGY_JSON = None
+
 # Margin (degrees) added around each VPU's bbox before downloading.
 BBOX_MARGIN_DEG = 0.1
 
@@ -76,6 +84,7 @@ FRESH_START = False
 
 EVENTS_CSV = EVENTS_CSV or _DEFAULT_EVENTS_CSV
 CACHE_DIR = CACHE_DIR or _DEFAULT_CACHE_DIR
+TOPOLOGY_JSON = TOPOLOGY_JSON or (CACHE_DIR.parent / 'topology.json')
 
 # Output NetCDF path for merged 15-min MRMS precipitation.
 OUT_NC = CACHE_DIR / 'mrms_15min.nc'
@@ -98,6 +107,7 @@ def parse_args():
         "auto-merge at the end of this run (see TAG_SUFFIX above).",
     )
     p.add_argument('--cache-dir', type=Path, default=CACHE_DIR)
+    p.add_argument('--topology-json', type=Path, default=TOPOLOGY_JSON)
     p.add_argument('--out-nc', type=Path, default=OUT_NC)
     p.add_argument('--max-workers', type=int, default=MAX_WORKERS)
     p.add_argument('--window-days', type=float, default=WINDOW_DAYS)
@@ -114,6 +124,7 @@ def mrms_extract():
     vpu_subset = args.vpu_subset.split(',') if args.vpu_subset else None
     tag_suffix = args.tag_suffix
     cache_dir = args.cache_dir
+    topology_json = args.topology_json
     out_nc = args.out_nc
     max_workers = args.max_workers
     window_days = args.window_days
@@ -123,12 +134,23 @@ def mrms_extract():
     catchments_master, network, flowpaths, nexus = load_hydrofabric(cache_dir)
     log.info('hydrofabric: %d catchments', len(catchments_master))
 
+    gauge_divide_map = load_gauge_divide_map(topology_json)
+    log.info(
+        '%d gauge->divide corrections loaded from %s',
+        len(gauge_divide_map),
+        topology_json,
+    )
+
     events = pd.read_csv(events_csv, dtype={'STAID': str})
     if EVENT_IDS is not None:
         events = events[events['event_id'].isin(EVENT_IDS)]
 
+    seed_cat = (
+        events['STAID'].astype(str).str.zfill(8).map(gauge_divide_map)
+        .fillna(events['gage_cat-id'])
+    )
     cat_vpu = catchments_master.set_index('divide_id')['vpuid']
-    events = events.assign(vpuid=events['gage_cat-id'].map(cat_vpu))
+    events = events.assign(vpuid=seed_cat.map(cat_vpu))
     vpus = sorted(events['vpuid'].dropna().unique())
     if vpu_subset is not None:
         vpus = [v for v in vpus if v in vpu_subset]
@@ -181,6 +203,7 @@ def mrms_extract():
             tag=vpu_tag,
             window_days=window_days,
             centroid=centroid,
+            gauge_divide_map=gauge_divide_map,
         )
         log.info(
             'manifest: %d events resolved to upstream catchments',

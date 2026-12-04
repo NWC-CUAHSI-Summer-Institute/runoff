@@ -33,6 +33,7 @@ log = logging.getLogger('hf-extract')
 #   None = default path set in runoff config.
 EVENTS_CSV = None
 GAGE_CAT_COL = 'gage_cat-id'
+GAGE_STAID_COL = 'STAID'
 
 # Explicit list of seed divide IDs.
 #   None -- use EVENTS_CSV/GAGE_CAT_COL instead.
@@ -80,6 +81,42 @@ def collect_divide_ids_from_csv(csv_path: Path, column: str) -> list[str]:
     return sorted(ids)
 
 
+def load_seed_gages_from_csv(
+    csv_path: Path, staid_col: str, cat_col: str
+) -> pd.DataFrame:
+    """Return unique (STAID, divide_id) pairs already snapped by engine/geo/_gage_to_cat.py.
+
+    _gage_to_cat.py assigns `cat_col` via a nearest-flowpath spatial join on
+    each gage's own lat/lon -- this is the authoritative gage-to-divide
+    mapping and works uniformly for every gage regardless of whether it also
+    has a `hydrolocations` entry in the hydrofabric.
+
+    Parameters
+    ----------
+    csv_path
+        Path to a CSV file containing gage STAID + snapped divide ID columns.
+    staid_col
+        Name of the column holding gage USGS site numbers.
+    cat_col
+        Name of the column holding snapped divide IDs (cat-XXXXX strings).
+
+    Returns
+    -------
+    pd.DataFrame
+        Columns [staid_col, cat_col], one row per unique gage.
+    """
+    df = pd.read_csv(csv_path, usecols=[staid_col, cat_col], dtype={staid_col: str})
+    df[staid_col] = df[staid_col].str.strip().str.zfill(8)
+    df = df.dropna(subset=[cat_col]).drop_duplicates(staid_col).reset_index(drop=True)
+    log.info(
+        'Found %d unique gages / %d unique divide IDs in %s',
+        len(df),
+        df[cat_col].nunique(),
+        csv_path,
+    )
+    return df
+
+
 def build_full_upstream_network(
     hf_path: str,
     divide_ids: list[str],
@@ -121,11 +158,102 @@ def build_full_upstream_network(
     return nodes, subgraph_edges
 
 
+def resolve_hydrolocation_gages(conn: sqlite3.Connection) -> pd.DataFrame:
+    """All USGS-gage hydrolocations in the hydrofabric, joined to their divide.
+
+    Joins directly on the exact waterbody a hydrolocation references
+    (`flowpaths.id = hydrolocations.id`). Previously this instead joined on
+    `divides.divide_id = hydrolocations.nex_id` (comparing a 'cat-X' string
+    to a 'nex-X' string -- never matches) unioned with a numeric heuristic
+    assuming a gage's waterbody id equals its containing catchment's id
+    (`'wb' || cat_number == hydrolocation.id`); that heuristic breaks
+    whenever the hydrolocation's waterbody belongs to a numerically
+    different catchment (e.g. a confluence), which happened for 16/152 gages
+    in one study region. This direct join fixes 14 of those 16 and
+    reproduces the same divide for every gage the old heuristic did get
+    right. A waterbody can carry >1 flowpath row in rare cases; any gage
+    with an ambiguous (>1 distinct divide) match is dropped rather than
+    guessed, so it's up to the caller to supply a fallback for those (and
+    for the remaining 2/16 with no `hydrolocations` row at all).
+
+    Returns
+    -------
+    DataFrame
+        columns: STAID, cat_id (divide, 'cat-XXXXX' string). One row per
+        unambiguously-resolved gage.
+    """
+    rows = conn.execute(
+        """
+        SELECT h.hl_link AS STAID, f.divide_id AS cat_id
+        FROM hydrolocations h
+        JOIN flowpaths f ON f.id = h.id
+        WHERE h.hl_reference IN ('gages', 'usgs-gage')
+        """,
+    ).fetchall()
+    df = pd.DataFrame(rows, columns=['STAID', 'cat_id'])
+    ambiguous = df.groupby('STAID')['cat_id'].nunique()
+    df = df[~df['STAID'].isin(ambiguous[ambiguous > 1].index)]
+    return df.drop_duplicates('STAID').reset_index(drop=True)
+
+
+def resolve_seed_divides(
+    hl_gages: pd.DataFrame,
+    seed_gages: pd.DataFrame,
+    staid_col: str,
+    cat_col: str,
+) -> pd.DataFrame:
+    """Correct each seed gage's divide: hydrolocations when available, else its spatial snap.
+
+    Must run *before* `build_full_upstream_network`: seeding the upstream
+    walk from an imprecise spatial-snap divide can leave the hydrolocation's
+    actual (correct) catchment just outside the reachable subgraph, so
+    fixing only the final gage->divide lookup isn't enough on its own.
+
+    Parameters
+    ----------
+    hl_gages
+        Output of `resolve_hydrolocation_gages`.
+    seed_gages
+        Fallback gage->divide mapping (nearest-flowpath spatial snap from
+        engine/geo/_gage_to_cat.py), one row per unique gage, columns
+        [staid_col, cat_col] (see `load_seed_gages_from_csv`).
+    staid_col
+        Name of the gage STAID column in `seed_gages`.
+    cat_col
+        Name of the snapped divide-ID column in `seed_gages`; overwritten
+        in the returned frame with the resolved divide.
+
+    Returns
+    -------
+    DataFrame
+        Same columns as `seed_gages`, one row per gage, divide corrected.
+    """
+    fallback = seed_gages.rename(columns={staid_col: 'STAID', cat_col: 'cat_id'})[
+        ['STAID', 'cat_id']
+    ]
+    combined = (
+        pd.concat(
+            [hl_gages[hl_gages['STAID'].isin(fallback['STAID'])], fallback],
+            ignore_index=True,
+        )
+        .drop_duplicates('STAID', keep='first')  # hydrolocations rows listed first
+    )
+    return combined.rename(columns={'STAID': staid_col, 'cat_id': cat_col})
+
+
 def find_gages_in_region(
     conn: sqlite3.Connection,
     node_ids: set[int],
+    hl_gages: pd.DataFrame,
+    seed_gages: pd.DataFrame,
+    staid_col: str,
+    cat_col: str,
 ) -> pd.DataFrame:
-    """Return USGS gages whose outlet waterbody falls within node_ids.
+    """Return every USGS gage (hydrofabric-wide) whose divide is in node_ids.
+
+    `seed_gages` (already resolved by `resolve_seed_divides`) is folded in
+    on top so our own event/study gages are always present even when they
+    have no `hydrolocations` row (see `resolve_hydrolocation_gages`).
 
     Parameters
     ----------
@@ -133,42 +261,39 @@ def find_gages_in_region(
         Open SQLite connection to the hydrofabric GeoPackage.
     node_ids
         Integer divide IDs in the study subgraph.
+    hl_gages
+        Output of `resolve_hydrolocation_gages`.
+    seed_gages
+        Output of `resolve_seed_divides` (empty if seeding was by explicit
+        --divide-ids rather than a gage CSV).
+    staid_col
+        Name of the gage STAID column in `seed_gages`.
+    cat_col
+        Name of the divide-ID column in `seed_gages`.
 
     Returns
     -------
     DataFrame
         columns: STAID, divide_id (int), DRAIN_SQKM.
     """
-    rows = conn.execute(
-        """
-        SELECT h.hl_link AS STAID,
-               CAST(SUBSTR(h.id, 4) AS INTEGER) AS divide_id,
-               d.tot_drainage_areasqkm AS DRAIN_SQKM
-        FROM hydrolocations h
-        JOIN divides d ON d.divide_id = h.nex_id
-        WHERE h.hl_reference IN ('gages', 'usgs-gage')
-          AND h.id LIKE 'wb-%'
-
-        UNION
-
-        SELECT h.hl_link,
-               CAST(SUBSTR(h.id, 4) AS INTEGER),
-               d.tot_drainage_areasqkm
-        FROM hydrolocations h
-        JOIN divides d ON 'wb' || SUBSTR(d.divide_id, 4) = h.id
-        WHERE h.hl_reference IN ('gages', 'usgs-gage')
-          AND h.id LIKE 'wb-%'
-        """,
-    ).fetchall()
-
-    df = pd.DataFrame(rows, columns=['STAID', 'divide_id', 'DRAIN_SQKM'])
-    df = (
-        df[df['divide_id'].isin(node_ids)]
-        .drop_duplicates('STAID')
-        .reset_index(drop=True)
+    fallback = seed_gages.rename(columns={staid_col: 'STAID', cat_col: 'cat_id'})[
+        ['STAID', 'cat_id']
+    ]
+    combined = pd.concat([hl_gages, fallback], ignore_index=True).drop_duplicates(
+        'STAID', keep='first'
     )
-    log.info('Found %d USGS gages in study region', len(df))
-    return df
+
+    combined['divide_id'] = combined['cat_id'].map(_cat_to_int)
+    combined = combined[combined['divide_id'].isin(node_ids)].reset_index(drop=True)
+
+    area_map = dict(
+        conn.execute('SELECT divide_id, tot_drainage_areasqkm FROM divides').fetchall()
+    )
+    combined['DRAIN_SQKM'] = combined['cat_id'].map(area_map)
+
+    combined = combined[['STAID', 'divide_id', 'DRAIN_SQKM']]
+    log.info('Found %d USGS gages in study region', len(combined))
+    return combined
 
 
 def build_topology_json(
@@ -263,15 +388,26 @@ def extract_hf():
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    # collect seed divide ids
+    conn = sqlite3.connect(args.gpkg)
+    hl_gages = resolve_hydrolocation_gages(conn)
+
+    # collect seed divide ids (+ gage->divide mapping, when sourced from a CSV)
     if args.divide_ids:
         seed_ids = args.divide_ids
+        seed_gages = pd.DataFrame(columns=[GAGE_STAID_COL, args.csv_column])
     else:
-        seed_ids = collect_divide_ids_from_csv(args.csv, args.csv_column)
+        seed_gages = load_seed_gages_from_csv(
+            args.csv, GAGE_STAID_COL, args.csv_column
+        )
+        # Correct divides *before* seeding the upstream walk -- seeding from
+        # an imprecise spatial snap can leave a gage's true (hydrolocation)
+        # catchment just outside the reachable subgraph.
+        seed_gages = resolve_seed_divides(
+            hl_gages, seed_gages, GAGE_STAID_COL, args.csv_column
+        )
+        seed_ids = sorted(seed_gages[args.csv_column].unique())
 
     log.info('Seed divide IDs: %d', len(seed_ids))
-
-    conn = sqlite3.connect(args.gpkg)
 
     # build network subgraph
     if args.upstream:
@@ -281,7 +417,9 @@ def extract_hf():
         edges = []
 
     # find gages
-    gages_df = find_gages_in_region(conn, nodes)
+    gages_df = find_gages_in_region(
+        conn, nodes, hl_gages, seed_gages, GAGE_STAID_COL, args.csv_column
+    )
 
     # extract divide geometries
     log.info('Extracting divide geometries ...')

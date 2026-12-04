@@ -21,7 +21,7 @@ log = logging.getLogger('mrms-merge')
 PARTS = sorted((CACHE_DIR / 'mrms_runs').glob('*/mrms_15min_part.nc'))
 
 # Output NetCDF path for the merged 15-min MRMS precipitation.
-OUT_NC = CACHE_DIR / 'mrms_15min.nc'
+OUT_NC = CACHE_DIR.parent / 'mrms_15min.nc'
 # -------------------------- #
 
 
