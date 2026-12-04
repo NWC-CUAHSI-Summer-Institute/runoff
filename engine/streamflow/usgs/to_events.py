@@ -1,5 +1,9 @@
 """Convert a USGS discharge CSV to an event-indexed NetCDF.
 
+Values below 0 (negative flows and the NWIS -999999 sentinel) are masked to
+NaN, and so are values carrying a BAD_QUALIFIERS code when the CSV has a
+'qualifiers' column (see runoff.usgs.mask_discharge).
+
 @drworm
 """
 
@@ -12,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from runoff import EVENTS_CSV, _EPOCH
+from runoff.usgs import BAD_QUALIFIERS, mask_discharge
 
 log = logging.getLogger('usgs-to-events')
 
@@ -28,6 +33,10 @@ OUTPUT_NC = EVENTS_CSV.parent / 'streamflow.nc'
 
 # zlib compression level 1-9.
 COMPLEVEL = 4
+
+# NWIS qualifier codes to mask (used only if the CSV has a 'qualifiers'
+#   column, written by extract.py since qualifier support was added).
+QUALIFIERS_TO_MASK = list(BAD_QUALIFIERS)
 # -------------------------- #
 
 
@@ -73,6 +82,13 @@ def parse_args():
         help="Output NetCDF path (default: %(default)s)",
     )
     parser.add_argument(
+        '--mask-qualifiers',
+        nargs='*',
+        default=QUALIFIERS_TO_MASK,
+        help="NWIS qualifier codes to mask; pass none to disable "
+        "(default: %(default)s)",
+    )
+    parser.add_argument(
         '--complevel',
         type=int,
         default=COMPLEVEL,
@@ -99,12 +115,18 @@ def to_events() -> None:
     log.info('Forcing NC: %d events, max_steps=%d', n_events, max_steps)
 
     log.info('Reading CSV: %s', args.csv)
+    header = pd.read_csv(args.csv, nrows=0).columns
+    usecols = ['STAID', 'datetime', 'discharge_cfs']
+    if 'qualifiers' in header:
+        usecols.append('qualifiers')
     df_raw = pd.read_csv(
         args.csv,
-        usecols=['STAID', 'datetime', 'discharge_cfs'],
+        usecols=usecols,
         parse_dates=['datetime'],
         date_format="%Y-%m-%d %H:%M:%S",
+        dtype={'qualifiers': str} if 'qualifiers' in header else None,
     )
+    df_raw = mask_discharge(df_raw, bad_qualifiers=args.mask_qualifiers)
     df_raw['STAID'] = df_raw['STAID'].astype(str).str.zfill(8)
     df_raw['datetime'] = df_raw['datetime'].dt.tz_localize('UTC')
 
