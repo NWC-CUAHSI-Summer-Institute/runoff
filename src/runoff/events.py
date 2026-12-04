@@ -146,21 +146,131 @@ def detect_events(
     return events.reset_index(drop=True)
 
 
-def detect_events_with_fallback(q: pd.Series, **detect_kwargs) -> pd.DataFrame:
-    """Try hydrotools event detection; if it fails due to data gaps, retry
-    with a gap-filled series (interpolated + ffill + bfill) before giving up.
-    """
-    try:
-        return detect_events(_clean_for_events(q), **detect_kwargs)
-    except Exception as err:  # noqa: BLE001 -- retry with gap-filled series below
-        log.warning('hydrotools failed (%s); retrying with gap-filled series ...', err)
+def split_on_gaps(q: pd.Series, min_segment: str = '2D') -> list[pd.Series]:
+    """Split a series at NaN gaps into contiguous, gap-free segments.
 
-    try:
-        q_filled = q.interpolate(method='time').ffill().bfill()
-        return detect_events(_clean_for_events(q_filled), **detect_kwargs)
-    except Exception as err2:  # noqa: BLE001 -- give up, return an empty event table
-        log.warning('hydrotools failed again (%s); skipping site.', err2)
+    Segments shorter than 'min_segment' are dropped, since hydrotools needs
+    a few rolling windows of record to separate baseflow.
+    """
+    valid = q.notna().to_numpy()
+    if not valid.any():
+        return []
+    seg_id = np.cumsum(np.r_[True, valid[1:] != valid[:-1]])
+    min_len = pd.Timedelta(min_segment)
+    segments = []
+    for _, seg in q[valid].groupby(seg_id[valid]):
+        if seg.index[-1] - seg.index[0] >= min_len:
+            segments.append(seg)
+    return segments
+
+
+def detect_events_with_fallback(
+    q: pd.Series,
+    min_segment: str = '2D',
+    **detect_kwargs,
+) -> pd.DataFrame:
+    """Run hydrotools event detection separately on each gap-free segment.
+
+    Earlier versions gap-filled the whole record (interpolate + unlimited
+    ffill/bfill) when hydrotools failed, which turned multi-day sensor gaps
+    into flat segments and fake events. Gaps are now left in place (see
+    runoff.usgs.fill_short_gaps for the short ones) and each contiguous
+    segment is decomposed on its own; a segment hydrotools cannot handle is
+    skipped with a warning.
+    """
+    segments = split_on_gaps(q, min_segment=min_segment)
+    if len(segments) > 1:
+        log.info('Record split into %d gap-free segments', len(segments))
+
+    tables = []
+    for seg in segments:
+        try:
+            tables.append(detect_events(_clean_for_events(seg), **detect_kwargs))
+        except Exception as err:  # noqa: BLE001 -- skip this segment, keep the rest
+            log.warning(
+                'hydrotools failed on segment %s - %s (%s); skipping it.',
+                seg.index[0],
+                seg.index[-1],
+                err,
+            )
+    if not tables:
         return pd.DataFrame(columns=['start', 'end', 'peak', 't_peak'])
+    return pd.concat(tables, ignore_index=True)
+
+
+def select_independent_peaks(
+    table: pd.DataFrame,
+    min_separation_h: float = 72.0,
+    peaks_per_year: int | None = None,
+    staid_col: str = 'STAID',
+    time_col: str = 'peak_time',
+    peak_col: str = 'peak_flow_cfs',
+) -> pd.DataFrame:
+    """Keep one event per independent peak, optionally the N largest per water year.
+
+    Hydrograph decomposition emits several overlapping events per storm
+    (one per sub-peak or day the gauge stays elevated), so most fixed-length
+    forcing windows used to contain a larger peak than their own. Peaks are
+    declustered greedily per gauge: in descending peak order, an event is
+    kept only if no already-kept peak lies within 'min_separation_h'. With
+    'min_separation_h' equal to the half-width of the forcing window (72 h
+    for the 6-day window), no kept event's window contains a larger kept
+    peak.
+
+    Parameters
+    ----------
+    table
+        Event table with gauge, peak time, and peak flow columns.
+    min_separation_h
+        Minimum time between two kept peaks of the same gauge (hours).
+    peaks_per_year
+        If set, keep only the N largest independent peaks per gauge and
+        water year (of the peak time). None keeps all.
+    staid_col, time_col, peak_col
+        Column names for the gauge ID, peak time, and peak flow.
+
+    Returns
+    -------
+    pd.DataFrame
+        Subset of 'table' (original row order), with a 'peak_rank_wy'
+        column: 1 is the largest kept peak of that gauge and water year.
+    """
+    if table.empty:
+        return table.assign(peak_rank_wy=pd.Series(dtype='int64'))
+
+    t_peak = pd.to_datetime(table[time_col], utc=True)
+    sep = np.timedelta64(int(min_separation_h * 3600), 's')
+    keep = np.zeros(len(table), dtype=bool)
+
+    for _, idx in table.groupby(staid_col).indices.items():
+        times = t_peak.to_numpy()[idx]
+        order = np.argsort(-table[peak_col].to_numpy()[idx], kind='stable')
+        kept_times: list[np.datetime64] = []
+        for k in order:
+            t = times[k]
+            if all(abs(t - kt) >= sep for kt in kept_times):
+                kept_times.append(t)
+                keep[idx[k]] = True
+
+    out = table[keep].copy()
+    wy = t_peak[keep].map(water_year)
+    out['peak_rank_wy'] = (
+        out[peak_col]
+        .groupby([out[staid_col].to_numpy(), wy.to_numpy()])
+        .rank(method='first', ascending=False)
+        .astype('int64')
+    )
+    if peaks_per_year is not None:
+        out = out[out['peak_rank_wy'] <= peaks_per_year]
+
+    log.info(
+        'Independent peaks: kept %d of %d events (separation %.0f h, top %s per WY)',
+        len(out),
+        len(table),
+        min_separation_h,
+        peaks_per_year if peaks_per_year is not None else 'all',
+    )
+    return out
 
 
 def volume_acreft(series: pd.Series, start, end) -> float:
@@ -232,14 +342,28 @@ def process_site(
     wy_end: int,
     coords: dict | None = None,
     q_exceedance_pct: float = 50.0,
+    min_separation_h: float | None = 72.0,
+    peaks_per_year: int | None = None,
+    max_fill_steps: int = 4,
     **detect_kwargs,
 ) -> pd.DataFrame | None:
-    """Full event-extraction pipeline for one site. Returns the event table,
-    or None on failure / no events after filtering.
+    """Full event-extraction pipeline for one site.
+
+    Returns the event table, or None on failure / no events after filtering.
+    Events must peak at or above the Q at 'q_exceedance_pct'; then, unless
+    'min_separation_h' is None, only independent peaks are kept, optionally
+    the 'peaks_per_year' largest per water year (see
+    select_independent_peaks).
     """
     log.info('[%s] fetching WY%d-%d ...', site, wy_start, wy_end)
     try:
-        q = load_discharge_series(site, wy_start, wy_end, freq='15min')
+        q = load_discharge_series(
+            site,
+            wy_start,
+            wy_end,
+            freq='15min',
+            max_fill_steps=max_fill_steps,
+        )
     except Exception as exc:  # noqa: BLE001 -- log and skip this site, continue the batch
         log.warning('[%s] ERROR retrieving data: %s', site, exc)
         return None
@@ -274,6 +398,12 @@ def process_site(
         return None
 
     table = build_event_table(q, events, site)
+    if min_separation_h is not None:
+        table = select_independent_peaks(
+            table,
+            min_separation_h=min_separation_h,
+            peaks_per_year=peaks_per_year,
+        ).reset_index(drop=True)
     lat, lon = (coords or {}).get(site, (None, None))
     table['gage_lat'] = lat
     table['gage_lon'] = lon

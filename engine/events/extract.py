@@ -2,7 +2,9 @@
 
 Finds all gages inside each HUC8 in HUC8_LIST, downloads discharge, and
 separates hydrographs into individual flood events. Only events with a
-peak at or above the Q_EXCEEDANCE_PCT flow-duration threshold are kept.
+peak at or above the Q_EXCEEDANCE_PCT flow-duration threshold are kept, then
+only independent peaks (MIN_PEAK_SEPARATION_H apart), at most PEAKS_PER_YEAR
+per gage and water year.
 
 Outputs:
     - stations_huc8_<ID>.csv: gages found inside each HUC8.
@@ -53,6 +55,21 @@ WY_END = 2025
 #   25 = Q25 (exceeded only 25% of the time) -- stricter, larger events only.
 Q_EXCEEDANCE_PCT = 25
 
+# Keep one event per independent peak: in descending peak order, an event is
+# kept only if no kept peak of the same gage lies within this many hours.
+# 72 = half of the 6-day forcing window, so no window holds a larger kept
+# peak. None disables declustering (one event per hydrotools event).
+MIN_PEAK_SEPARATION_H = 72.0
+
+# Keep only the N largest independent peaks per gage and water year.
+#   None = keep all independent peaks above Q_EXCEEDANCE_PCT.
+PEAKS_PER_YEAR = 10
+
+# Largest USGS data gap (15-min steps) that is interpolated before event
+# detection. Longer gaps stay NaN and split the record into segments, instead
+# of being forward-filled into flat runs that become fake events.
+MAX_FILL_STEPS = 4
+
 # Flash-flood-tuned event detection parameters (NOAA-OWP hydrotools), applying
 # less smoothing than the hydrotools defaults to capture "flashier" events.
 DETECT_KWARGS = {
@@ -82,6 +99,13 @@ def parse_args():
     p.add_argument('--wy-start', type=int, default=WY_START)
     p.add_argument('--wy-end', type=int, default=WY_END)
     p.add_argument('--q-exceedance-pct', type=float, default=Q_EXCEEDANCE_PCT)
+    p.add_argument(
+        '--min-peak-separation-h',
+        type=float,
+        default=MIN_PEAK_SEPARATION_H,
+    )
+    p.add_argument('--peaks-per-year', type=int, default=PEAKS_PER_YEAR)
+    p.add_argument('--max-fill-steps', type=int, default=MAX_FILL_STEPS)
     return p.parse_args()
 
 
@@ -94,6 +118,9 @@ def run(
     wy_start: int,
     wy_end: int,
     q_exceedance_pct: float,
+    min_peak_separation_h: float | None = MIN_PEAK_SEPARATION_H,
+    peaks_per_year: int | None = PEAKS_PER_YEAR,
+    max_fill_steps: int = MAX_FILL_STEPS,
 ) -> dict:
     """Run the event extraction pipeline for one HUC8."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -114,6 +141,9 @@ def run(
             wy_end,
             coords=coords,
             q_exceedance_pct=q_exceedance_pct,
+            min_separation_h=min_peak_separation_h,
+            peaks_per_year=peaks_per_year,
+            max_fill_steps=max_fill_steps,
             **DETECT_KWARGS,
         )
         if table is not None:
@@ -144,6 +174,9 @@ def event_extract() -> None:
             wy_start=args.wy_start,
             wy_end=args.wy_end,
             q_exceedance_pct=args.q_exceedance_pct,
+            min_peak_separation_h=args.min_peak_separation_h,
+            peaks_per_year=args.peaks_per_year,
+            max_fill_steps=args.max_fill_steps,
         )
 
 
