@@ -307,6 +307,23 @@ def load_gauge_divide_map(topology_json: Path) -> dict[str, str]:
     return {staid: f'cat-{divide}' for staid, divide in topo['gage_hf'].items()}
 
 
+def load_topology_links(topology_json: Path) -> dict[str, list[str]]:
+    """Extra upstream links from a dMG topology.json's 'synthetic_edges'.
+
+    engine/geo/extract_hf.py adds these where the hydrofabric divide graph
+    misses part of a gage's basin (divides inside the gage's NLDI basin
+    linked to its outlet). Returns downstream 'cat-X' -> [upstream 'cat-Y'],
+    empty if the file has none.
+    """
+    import json
+
+    topo = json.loads(Path(topology_json).read_text())
+    links: dict[str, list[str]] = {}
+    for up, dn in topo.get('synthetic_edges', []):
+        links.setdefault(f'cat-{dn}', []).append(f'cat-{up}')
+    return links
+
+
 def _upstream_graph(cache_dir: Path) -> dict:
     """Build (or load cached) the CONUS upstream-catchment graph."""
     f = Path(cache_dir) / 'upstream_graph.pkl'
@@ -324,6 +341,7 @@ def build_manifest(
     window_days: float = WINDOW_DAYS,
     centroid: str = 'midpoint',
     gauge_divide_map: dict[str, str] | None = None,
+    extra_links: dict[str, list[str]] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Resolve each event to its upstream catchments and a forcing window.
 
@@ -342,6 +360,11 @@ def build_manifest(
         used as the upstream-resolution seed instead of `events`' own
         `gage_cat-id` column for any gauge present in the map. Gauges not in
         the map fall back to `gage_cat-id`.
+    extra_links
+        Optional downstream 'cat-X' -> [upstream 'cat-Y'] links added to the
+        hydrofabric upstream graph (see `load_topology_links`). Note the
+        manifest is cached per tag in cache_dir: rebuild it (fresh start or
+        a new cache_dir) after the links change.
     """
     cache_dir = Path(cache_dir)
     suffix = f'_{tag}' if tag else ''
@@ -356,6 +379,10 @@ def build_manifest(
     window_half = pd.to_timedelta(window_days / 2, unit='D')
 
     graph = _upstream_graph(cache_dir)
+    if extra_links:
+        graph = {k: list(v) for k, v in graph.items()}
+        for dn, ups in extra_links.items():
+            graph.setdefault(dn, []).extend(u for u in ups if u not in graph[dn])
     upstream_cache: dict[str, set] = {}
 
     def upstream_cats_of(cat_id: str) -> set:

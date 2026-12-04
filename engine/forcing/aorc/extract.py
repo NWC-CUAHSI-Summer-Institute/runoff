@@ -20,7 +20,12 @@ from pathlib import Path
 
 import pandas as pd
 
-from runoff.mrms import load_hydrofabric, load_gauge_divide_map, build_manifest
+from runoff.mrms import (
+    build_manifest,
+    load_gauge_divide_map,
+    load_hydrofabric,
+    load_topology_links,
+)
 from runoff.aorc import (
     build_weighted_crosswalk,
     build_shards,
@@ -129,6 +134,7 @@ def aorc_extract():
     log.info('hydrofabric: %d catchments', len(catchments_master))
 
     gauge_divide_map = load_gauge_divide_map(topology_json)
+    extra_links = load_topology_links(topology_json)
     log.info(
         '%d gauge->divide corrections loaded from %s',
         len(gauge_divide_map),
@@ -200,6 +206,7 @@ def aorc_extract():
             window_days=window_days,
             centroid=centroid,
             gauge_divide_map=gauge_divide_map,
+            extra_links=extra_links,
         )
         log.info('manifest: %d events resolved to upstream catchments', len(manifest))
 
