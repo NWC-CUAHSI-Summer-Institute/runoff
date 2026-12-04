@@ -226,14 +226,15 @@ def groupby_mean_equal(data: np.ndarray, interval: np.ndarray) -> np.ndarray:
     return g_sum / g_count
 
 
-def disaggregate_to_15min(
+def disaggregate_hourly(
     data: np.ndarray,
     var_name: str,
     time_vals: np.ndarray,
+    timestep_min: int = 15,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Disaggregate hourly catchment data to 15-minute intervals.
+    """Disaggregate hourly catchment data to a sub-hourly timestep.
 
-    Accumulated variables (APCP_surface): uniform split / 4.
+    Accumulated variables (APCP_surface): uniform split over the sub-steps.
     Instantaneous variables: linear interpolation between hourly values.
 
     Parameters
@@ -244,29 +245,57 @@ def disaggregate_to_15min(
         Variable name, used to select accumulation vs. interpolation.
     time_vals
         Hourly datetime64 array, shape (n_hours,).
+    timestep_min
+        Output step in minutes; must divide 60 (10, 15, 30, 60).
 
     Returns
     -------
-    data_15min
-        Shape (n_basins, n_hours * 4).
-    time_15min
-        datetime64[m] array, shape (n_hours * 4,).
+    data_sub
+        Shape (n_basins, n_hours * 60 / timestep_min).
+    time_sub
+        datetime64[m] array, shape (n_hours * 60 / timestep_min,).
     """
+    if 60 % timestep_min != 0:
+        raise ValueError(f"timestep_min must divide 60, got {timestep_min}.")
+    factor = 60 // timestep_min
     n_hours = data.shape[1]
-    n_steps = n_hours * 4
+    n_steps = n_hours * factor
 
     if var_name in ACCUM_VARS:
-        data_15min = np.repeat(data / 4.0, 4, axis=1)
+        data_sub = np.repeat(data / factor, factor, axis=1)
     else:
-        x_15 = np.arange(n_steps, dtype=np.float64) * 0.25
-        i_low = np.clip(np.floor(x_15).astype(int), 0, n_hours - 1)
-        i_high = np.clip(np.ceil(x_15).astype(int), 0, n_hours - 1)
-        frac = (x_15 - i_low).astype(np.float32)
-        data_15min = data[:, i_low] * (1.0 - frac) + data[:, i_high] * frac
+        x = np.arange(n_steps, dtype=np.float64) / factor
+        i_low = np.clip(np.floor(x).astype(int), 0, n_hours - 1)
+        i_high = np.clip(np.ceil(x).astype(int), 0, n_hours - 1)
+        frac = (x - i_low).astype(np.float32)
+        data_sub = data[:, i_low] * (1.0 - frac) + data[:, i_high] * frac
 
     t0 = time_vals[0].astype('datetime64[m]')
-    time_15min = t0 + np.arange(n_steps) * np.timedelta64(15, 'm')
-    return data_15min, time_15min
+    time_sub = t0 + np.arange(n_steps) * np.timedelta64(timestep_min, 'm')
+    return data_sub, time_sub
+
+
+def disaggregate_to_15min(
+    data: np.ndarray,
+    var_name: str,
+    time_vals: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Disaggregate hourly catchment data to 15-minute intervals.
+
+    Kept for backward compatibility; see disaggregate_hourly.
+    """
+    return disaggregate_hourly(data, var_name, time_vals, timestep_min=15)
+
+
+def _sub_hourly_vars(timestep_min: int) -> dict:
+    """Units and long names of the sub-hourly AORC output variables."""
+    return {
+        'T': ('degC', "Air temperature at 2 m (interpolated)"),
+        'PET': (
+            f"mm {timestep_min}min-1",
+            f"Penman-Monteith ET0 ({timestep_min}-min, uniform split)",
+        ),
+    }
 
 
 def _atomic_write(write_fn: Callable[[str], None], path: str | Path) -> None:
@@ -618,12 +647,17 @@ def extract_all(
     divide_id_of: dict,
     antecedent_days: float = ANTECEDENT_DAYS,
     max_15min_steps: int = 577,
+    timestep_min: int = 15,
 ) -> None:
-    """Extract per-event hourly and 15-min AORC forcing to out_hr_nc/out_15min_nc.
+    """Extract per-event hourly and sub-hourly AORC forcing.
 
-    Each event only ever gets its own upstream catchments (resolved from
-    event_catchment_windows), not the VPU's full basin list.
+    Writes the hourly warmup to out_hr_nc and the event window, disaggregated
+    to timestep_min (10, 15, 30 or 60), to out_15min_nc. max_15min_steps is
+    the window length in timestep_min steps. Each event only ever gets its own
+    upstream catchments (resolved from event_catchment_windows), not the VPU's
+    full basin list.
     """
+    factor = 60 // timestep_min
     # Eager-load once to avoid repeated open/close overhead per event.
     ds = open_shards(shard_dir).load()
     time_dt = pd.DatetimeIndex(ds['time'].values)
@@ -706,8 +740,13 @@ def extract_all(
         temp_evt_c = cat_evt['TMP_2maboveground'] - 273.15
         pet_evt = _catchment_pet({**cat_evt, 'TMP_2maboveground': temp_evt_c})
         time_evt = time_dt[evt_mask]
-        tmp_15min, _ = disaggregate_to_15min(temp_evt_c, 'TMP', time_evt.values)
-        pet_15min = np.repeat(pet_evt / 4.0, 4, axis=1)
+        tmp_15min, _ = disaggregate_hourly(
+            temp_evt_c,
+            'TMP',
+            time_evt.values,
+            timestep_min=timestep_min,
+        )
+        pet_15min = np.repeat(pet_evt / factor, factor, axis=1)
         n15 = min(tmp_15min.shape[1], max_15min_steps)
 
         hr_records.append(
@@ -736,7 +775,7 @@ def extract_all(
                 'lon': local_lon,
                 'n_steps': n15,
                 'ts_start': time_evt[0],
-                'ts_end': time_evt[0] + pd.Timedelta(minutes=15 * (n15 - 1)),
+                'ts_end': time_evt[0] + pd.Timedelta(minutes=timestep_min * (n15 - 1)),
                 'T': tmp_15min[:, :n15],
                 'PET': pet_15min[:, :n15],
             },
@@ -758,10 +797,7 @@ def extract_all(
         out_15min_nc,
         min15_records,
         max_15min_steps,
-        {
-            'T': ('degC', "Air temperature at 2 m (interpolated)"),
-            'PET': ("mm 15min-1", "Penman-Monteith ET0 (15-min, uniform split)"),
-        },
+        _sub_hourly_vars(timestep_min),
     )
 
     if skipped:
@@ -895,13 +931,10 @@ def merge_hr_parts(part_paths: Iterable[Path], out_nc: Path) -> None:
     )
 
 
-def merge_15min_parts(part_paths: Iterable[Path], out_nc: Path) -> None:
-    """Merge per-VPU 15-min AORC part files into out_nc."""
-    _merge_event_parts(
-        part_paths,
-        out_nc,
-        {
-            'T': ('degC', "Air temperature at 2 m (interpolated)"),
-            'PET': ("mm 15min-1", "Penman-Monteith ET0 (15-min, uniform split)"),
-        },
-    )
+def merge_15min_parts(
+    part_paths: Iterable[Path],
+    out_nc: Path,
+    timestep_min: int = 15,
+) -> None:
+    """Merge per-VPU sub-hourly AORC part files (timestep_min steps) into out_nc."""
+    _merge_event_parts(part_paths, out_nc, _sub_hourly_vars(timestep_min))

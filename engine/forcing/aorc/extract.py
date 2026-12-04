@@ -2,10 +2,11 @@
 of flash flood events.
 
 Outputs:
-    - 15-min resolution forcing NetCDF for all events (window centered on
-      each event's centroid or peak flow time)
+    - Sub-hourly forcing NetCDF for all events (window centered on each
+      event's centroid or peak flow time); 15-min by default, set with
+      --timestep-min (10, 15, 30, 60)
     - 1-hr resolution forcing NetCDF for all events (antecedent days
-      preceding the 15-min window)
+      preceding the sub-hourly window)
 
 Edit the CONFIG block at the top of this file to set all options, or
 override per-invocation via CLI flags (see below).
@@ -76,6 +77,11 @@ CENTROID = 'peak'
 # Hourly warmup window (days) preceding each event's WINDOW_DAYS window.
 ANTECEDENT_DAYS = 30.0
 
+# Sub-hourly output timestep in minutes (10, 15, 30 or 60). AORC is hourly at
+#   source and is disaggregated to this step. Must match the MRMS run and
+#   merge_15min.py. 15 = original behavior.
+TIMESTEP_MIN = 15
+
 # Caching
 #   True -- ignore cached per-VPU windows/weights/shards and rebuild.
 #   Needed after any change to WINDOW_DAYS/CENTROID/ANTECEDENT_DAYS.
@@ -111,6 +117,14 @@ def parse_args():
     p.add_argument('--centroid', choices=['midpoint', 'peak'], default=CENTROID)
     p.add_argument('--antecedent-days', type=float, default=ANTECEDENT_DAYS)
     p.add_argument('--fresh-start', action='store_true', default=FRESH_START)
+    p.add_argument(
+        '--timestep-min',
+        type=int,
+        default=TIMESTEP_MIN,
+        choices=[10, 15, 30, 60],
+        help="sub-hourly output step in minutes; sets the default sub-hourly "
+        "output name (default: %(default)s)",
+    )
     return p.parse_args()
 
 
@@ -129,6 +143,9 @@ def aorc_extract():
     centroid = args.centroid
     antecedent_days = args.antecedent_days
     fresh_start = args.fresh_start
+    timestep_min = args.timestep_min
+    if timestep_min != 15 and out_15min_nc == OUT_15MIN_NC:
+        out_15min_nc = OUT_15MIN_NC.with_name(f'aorc_{timestep_min}min.nc')
 
     catchments_master, *_ = load_hydrofabric(cache_dir)
     log.info('hydrofabric: %d catchments', len(catchments_master))
@@ -165,9 +182,10 @@ def aorc_extract():
         antecedent_days,
     )
 
-    # 15-min steps in a window_days-wide window, + a small buffer for the
+    # Sub-hourly steps in a window_days-wide window, + a small buffer for the
     # outward hour-grid rounding in build_manifest.
-    max_15min_steps = int(round(window_days * 24 * 60 / 15)) + 1
+    max_15min_steps = int(round(window_days * 24 * 60 / timestep_min)) + 1
+    log.info('sub-hourly step: %d min -> %s', timestep_min, out_15min_nc.name)
 
     hr_parts, min15_parts = [], []
     for vpu in vpus:
@@ -186,7 +204,7 @@ def aorc_extract():
             log.info('FRESH_START: cleared manifest/weight cache and %s', vpu_dir)
 
         hr_part = vpu_dir / 'aorc_hr_part.nc'
-        min15_part = vpu_dir / 'aorc_15min_part.nc'
+        min15_part = vpu_dir / f'aorc_{timestep_min}min_part.nc'
         if not fresh_start and hr_part.exists() and min15_part.exists():
             log.info(
                 '%s and %s already exist -- skipping manifest/weights/shards/extract '
@@ -240,13 +258,14 @@ def aorc_extract():
             divide_id_of,
             antecedent_days=antecedent_days,
             max_15min_steps=max_15min_steps,
+            timestep_min=timestep_min,
         )
         hr_parts.append(hr_part)
         min15_parts.append(min15_part)
 
     if vpu_subset is None:
         merge_hr_parts(hr_parts, out_hr_nc)
-        merge_15min_parts(min15_parts, out_15min_nc)
+        merge_15min_parts(min15_parts, out_15min_nc, timestep_min=timestep_min)
     else:
         log.info('VPU subset %s done -> %s', vpu_subset, hr_parts + min15_parts)
         log.info(
