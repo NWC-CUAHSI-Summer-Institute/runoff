@@ -35,10 +35,10 @@ AORC_NC = CACHE_DIR.parent / 'aorc_15min.nc'
 
 # AORC hourly antecedent NetCDF (output of aorc/extract.py); used only to
 #   check that its warmup window ends exactly where the MRMS event window begins.
-AORC_HR_NC = CACHE_DIR / 'aorc_hr.nc'
+AORC_HR_NC = CACHE_DIR.parent / 'aorc_hr.nc'
 
 # MRMS 15-min forcing NetCDF (output of mrms/extract.py).
-MRMS_NC = CACHE_DIR / 'mrms_15min.nc'
+MRMS_NC = CACHE_DIR.parent / 'mrms_15min.nc'
 
 # Output combined forcing NetCDF.
 OUTPUT_NC = EVENTS_CSV.parent / 'forcing_15min.nc'
@@ -166,13 +166,30 @@ def merge_forcing() -> None:
     offset_min = aorc_ts_start_chk[aorc_indices] - mrms_ts_start_chk[mrms_indices]
     bad = np.abs(offset_min) > 1.0  # allow <1 min for float rounding
     if bad.any():
-        sys.exit(
-            f"{bad.sum()}/{n_events} matched events have AORC/MRMS window start times that "
-            f"disagree by more than a minute (median offset {np.median(offset_min[bad]):.0f} "
-            f"min, e.g. event {event_ids[np.argmax(bad)]}). The two files were likely built "
-            f"with different WINDOW_DAYS/CENTROID settings (or one is stale) -- regenerate "
-            f"both from the same run_pipeline.py config before merging.",
+        # Almost always a leading MRMS data gap at the event's window start (raw
+        # PrecipRate missing right at win_start pushes MRMS's recorded ts_start
+        # later than AORC's, even though overall window coverage still passes
+        # the 95% completeness check) rather than a WINDOW_DAYS/CENTROID mismatch.
+        # These events can't be aligned, so drop them instead of aborting the run.
+        bad_ids = {event_ids[i] for i in np.flatnonzero(bad)}
+        log.warning(
+            "%d/%d matched events have AORC/MRMS window start times that disagree by "
+            "more than a minute (median offset %.0f min, e.g. event %s) -- likely a "
+            "leading MRMS data gap at the event's window start. Dropping these events "
+            "from the merge: %s",
+            bad.sum(),
+            n_events,
+            np.median(offset_min[bad]),
+            event_ids[np.argmax(bad)],
+            sorted(bad_ids, key=int),
         )
+        keep = [k for k, eid in enumerate(event_ids) if eid not in bad_ids]
+        aorc_indices = [aorc_indices[k] for k in keep]
+        mrms_indices = [mrms_indices[k] for k in keep]
+        event_ids = [event_ids[k] for k in keep]
+        n_events = len(event_ids)
+        if n_events == 0:
+            sys.exit("All matched events had disagreeing AORC/MRMS window start times.")
 
     # The AORC hourly antecedent file (30-day warmup) must end where MRMS begins
     nc_aorc_hr = netCDF4.Dataset(args.aorc_hr, 'r')

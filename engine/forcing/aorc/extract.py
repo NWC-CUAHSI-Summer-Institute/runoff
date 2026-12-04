@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from runoff.mrms import load_hydrofabric, build_manifest
+from runoff.mrms import load_hydrofabric, load_gauge_divide_map, build_manifest
 from runoff.aorc import (
     build_weighted_crosswalk,
     build_shards,
@@ -49,6 +49,13 @@ VPU_SUBSET = None
 #   None = default path set in runoff config.
 CACHE_DIR = None
 
+# dMG topology.json (see engine/geo/extract_hf.py), used for each gauge's
+# corrected seed catchment instead of events.csv's own gage_cat-id (a
+# nearest-flowpath spatial snap that can pick the wrong catchment at a
+# confluence -- see runoff.mrms.load_gauge_divide_map's docstring).
+#   None = CACHE_DIR.parent / 'topology.json' (extract_hf.py's OUTPUT_DIR default).
+TOPOLOGY_JSON = None
+
 # More workers == faster. Make sure you have enough CPUs (=workers) and RAM.
 MAX_WORKERS = 32
 
@@ -73,6 +80,7 @@ FRESH_START = False
 
 EVENTS_CSV = EVENTS_CSV or _DEFAULT_EVENTS_CSV
 CACHE_DIR = CACHE_DIR or _DEFAULT_CACHE_DIR
+TOPOLOGY_JSON = TOPOLOGY_JSON or (CACHE_DIR.parent / 'topology.json')
 
 # Output NetCDF paths for 1) merged hourly and 2) 15-min AORC forcing.
 OUT_HR_NC = CACHE_DIR.parent / 'aorc_hr.nc'
@@ -90,6 +98,7 @@ def parse_args():
         'present in --events-csv (the VPU_SUBSET default).',
     )
     p.add_argument('--cache-dir', type=Path, default=CACHE_DIR)
+    p.add_argument('--topology-json', type=Path, default=TOPOLOGY_JSON)
     p.add_argument('--out-hr-nc', type=Path, default=OUT_HR_NC)
     p.add_argument('--out-15min-nc', type=Path, default=OUT_15MIN_NC)
     p.add_argument('--max-workers', type=int, default=MAX_WORKERS)
@@ -107,6 +116,7 @@ def aorc_extract():
     event_path = args.events_csv
     vpu_subset = args.vpu_subset.split(',') if args.vpu_subset else None
     cache_dir = args.cache_dir
+    topology_json = args.topology_json
     out_hr_nc = args.out_hr_nc
     out_15min_nc = args.out_15min_nc
     max_workers = args.max_workers
@@ -118,12 +128,23 @@ def aorc_extract():
     catchments_master, *_ = load_hydrofabric(cache_dir)
     log.info('hydrofabric: %d catchments', len(catchments_master))
 
+    gauge_divide_map = load_gauge_divide_map(topology_json)
+    log.info(
+        '%d gauge->divide corrections loaded from %s',
+        len(gauge_divide_map),
+        topology_json,
+    )
+
     events = pd.read_csv(event_path, dtype={'STAID': str})
     if EVENT_IDS is not None:
         events = events[events['event_id'].isin(EVENT_IDS)]
 
+    seed_cat = (
+        events['STAID'].astype(str).str.zfill(8).map(gauge_divide_map)
+        .fillna(events['gage_cat-id'])
+    )
     cat_vpu = catchments_master.set_index('divide_id')['vpuid']
-    events = events.assign(vpuid=events['gage_cat-id'].map(cat_vpu))
+    events = events.assign(vpuid=seed_cat.map(cat_vpu))
     vpus = sorted(events['vpuid'].dropna().unique())
     if vpu_subset is not None:
         vpus = [v for v in vpus if v in vpu_subset]
@@ -175,11 +196,16 @@ def aorc_extract():
             tag=vpu,
             window_days=window_days,
             centroid=centroid,
+            gauge_divide_map=gauge_divide_map,
         )
         log.info('manifest: %d events resolved to upstream catchments', len(manifest))
 
+        # build_manifest's own 'seed_divide_id' column already reflects the
+        # gauge_divide_map correction (falls back to gage_cat-id per-event
+        # for gauges not in the map); use it directly instead of a separate
+        # zip against vpu_events['gage_cat-id'].
         divide_id_of = dict(
-            zip(vpu_events['event_id'].astype(str), vpu_events['gage_cat-id']),
+            zip(manifest['storm_index'], manifest['seed_divide_id']),
         )
 
         divide_ids = event_catchment_windows['divide_id'].unique()

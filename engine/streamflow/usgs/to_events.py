@@ -33,7 +33,7 @@ COMPLEVEL = 4
 
 def _minutes_to_timestamp(minutes: float) -> pd.Timestamp:
     """Convert minutes-since-epoch float to a tz-aware UTC Timestamp."""
-    return _EPOCH + pd.Timedelta(minutes=minutes)
+    return (_EPOCH + pd.Timedelta(minutes=minutes)).tz_localize('UTC')
 
 
 def _load_str_var(ds: netCDF4.Dataset, name: str) -> np.ndarray:

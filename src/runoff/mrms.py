@@ -287,6 +287,26 @@ def build_crosswalk(
 #### per-event manifest: 5-day window + true upstream catchments
 
 
+def load_gauge_divide_map(topology_json: Path) -> dict[str, str]:
+    """Load the STAID -> 'cat-XXXXX' mapping from a dMG topology.json.
+
+    Use this (not events.csv's `gage_cat-id`) wherever a gauge's own
+    catchment is needed as a seed for upstream-catchment resolution.
+    `gage_cat-id` is a nearest-flowpath spatial snap on the gauge's lat/lon
+    (engine/geo/_gage_to_cat.py) and can land on the wrong catchment at a
+    confluence, where multiple small tributary catchments sit within a few
+    meters of each other; topology.json's `gage_hf` is resolved from the
+    hydrofabric's own curated gage attachment where available (see
+    engine/geo/extract_hf.py's resolve_hydrolocation_gages /
+    resolve_seed_divides), falling back to the same spatial snap only for
+    gauges with no hydrolocations entry at all.
+    """
+    import json
+
+    topo = json.loads(Path(topology_json).read_text())
+    return {staid: f'cat-{divide}' for staid, divide in topo['gage_hf'].items()}
+
+
 def _upstream_graph(cache_dir: Path) -> dict:
     """Build (or load cached) the CONUS upstream-catchment graph."""
     f = Path(cache_dir) / 'upstream_graph.pkl'
@@ -303,6 +323,7 @@ def build_manifest(
     tag: str = '',
     window_days: float = WINDOW_DAYS,
     centroid: str = 'midpoint',
+    gauge_divide_map: dict[str, str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Resolve each event to its upstream catchments and a forcing window.
 
@@ -316,6 +337,11 @@ def build_manifest(
         'midpoint' (default): window centered on the mean of BEGIN_DATE_TIME
         and END_DATE_TIME. 'peak': window centered on the event's peak_time
         column instead (requires a `peak_time` column in `events`).
+    gauge_divide_map
+        Optional STAID -> 'cat-XXXXX' override (see `load_gauge_divide_map`),
+        used as the upstream-resolution seed instead of `events`' own
+        `gage_cat-id` column for any gauge present in the map. Gauges not in
+        the map fall back to `gage_cat-id`.
     """
     cache_dir = Path(cache_dir)
     suffix = f'_{tag}' if tag else ''
@@ -366,17 +392,20 @@ def build_manifest(
 
     rows = []
     for _, s in ev.iterrows():
-        cats = upstream_cats_of(s['gage_cat-id'])
+        staid = str(s['STAID']).zfill(8)
+        seed_cat = (gauge_divide_map or {}).get(staid, s['gage_cat-id'])
+        cats = upstream_cats_of(seed_cat)
         if not cats:
             continue
         rows.append(
             {
                 'storm_index': str(s['event_id']),
-                'recording_gage_STAID': str(s['STAID']).zfill(8),
+                'recording_gage_STAID': staid,
                 'n_catchments': len(cats),
                 'win_start': s['win_start'],
                 'win_end': s['win_end'],
                 '_divide_ids': sorted(cats),
+                'seed_divide_id': seed_cat,
             },
         )
     manifest = pd.DataFrame(rows)
