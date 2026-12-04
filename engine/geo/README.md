@@ -9,3 +9,11 @@ Gage snapping and hydrofabric subsetting for the dMG flash model. The model conv
     - gauges.csv gets REF_SQKM, MODEL_SQKM, AREA_RATIO, AREA_OK, UPSTREAM_SOURCE, N_SYNTHETIC. Seed gages still outside tolerance are written to excluded_gauges.json (key excluded_gauges_area, readable by dMG path_excl_gauges with excl_gauges_strictness: area).
 
 On the HUC8 study gages this takes the number within 20% of GAGES-II from 117 to 150 of 152. The two left (01647850, 01649150) are smaller than the single divide they sit in.
+
+## Impervious cover
+
+add_imperviousness.py adds imperv_pct (NLCD 2021 percent impervious, catchment mean) to a dataset's attributes.nc, aligned by divide_id. Tiles are fetched from the MRLC WCS around the catchments in divides.gpkg and cached under cache/nlcd. Values above 100 are fill; the declared nodata of 0 is ignored so 0% pixels are kept.
+
+    python engine/geo/add_imperviousness.py --static-dir data/3-huc8
+
+dMG uses it once imperv_pct is listed in the observations all_attributes and the model attribute lists.
