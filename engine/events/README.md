@@ -106,8 +106,8 @@ cleanse.py builds a training-ready copy of a dataset (forcing_15min.nc, aorc_hr.
 
 1. Gages: drops gages whose modeled upstream area (topology reachability, the area dMG models) is not within 20% of the GAGES-II area, and ephemeral gages (more than 50% zero flow).
 2. Observed flow: rebuilt from a USGS discharge CSV with negative, sentinel, and (if the CSV has a qualifiers column) bad-qualifier values masked.
-3. Events: independent peaks only (declustered over the full events.csv, so a peak next to a larger one stays dropped even if the larger window was lost upstream), at least 90% observed in the scored window, the labelled peak is the max of the scored window (after the 96-step warmup), at least 5 mm basin-mean rain in the 48 h before the peak, then the 10 largest per gage and water year.
-4. Outputs: all three NetCDFs subset to the same event_id list in the same order, events.csv (with obs_peak_flow_cfs, obs_peak_time, rain_before_peak_mm, peak_rank_wy), gauges_check.csv, and cleanse_report.json with counts after each check.
+3. Events: independent peaks only (declustered over the full events.csv, so a peak next to a larger one stays dropped even if the larger window was lost upstream), at least 90% observed in the scored window, the labelled peak is the max of the scored window (after the 96-step warmup), at least 5 mm basin-mean rain in the 48 h before the peak, a scored-window basin-mean air temperature of at least 0 deg C (drops snowmelt, rain-on-snow, and frozen-ground windows; --keep-frozen to disable), then the 10 largest per gage and water year.
+4. Outputs: all three NetCDFs subset to the same event_id list in the same order, events.csv (with obs_peak_flow_cfs, obs_peak_time, rain_before_peak_mm, mean_temp_c, peak_rank_wy), gauges_check.csv, and cleanse_report.json with counts after each check.
 
     python engine/events/cleanse.py \
         --static-dir data/3-huc8 --nc-dir data/3-huc8-uncompressed \

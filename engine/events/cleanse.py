@@ -11,8 +11,9 @@ that a differentiable model cannot fit, without re-extracting any forcing:
    bad qualifier masked (see runoff.usgs.mask_discharge).
 3. Events: independent peaks only (declustered over the full event table),
    enough observations in the scored window, the labelled peak is the max of
-   the scored window, rain before the peak, then the PEAKS_PER_YEAR largest
-   per gauge and water year.
+   the scored window, rain before the peak, a scored-window basin-mean air
+   temperature of at least MIN_MEAN_TEMP_C (no snow or frozen-ground
+   windows), then the PEAKS_PER_YEAR largest per gauge and water year.
 4. Outputs, all keyed and ordered by the same event_id list:
    forcing_15min.nc, aorc_hr.nc (warmup aligned by event_id), streamflow.nc,
    events.csv, gauges_check.csv, and cleanse_report.json.
@@ -36,7 +37,7 @@ import netCDF4
 import numpy as np
 import pandas as pd
 
-from runoff import EVENTS_CSV as _DEFAULT_EVENTS_CSV
+from runoff import EVENTS_CSV as _DEFAULT_EVENTS_CSV, GAGES_CSV as _DEFAULT_GAGES_CSV
 from runoff.basins import AREA_TOL, load_ref_areas
 from runoff.cleanse import (
     STEP,
@@ -46,6 +47,7 @@ from runoff.cleanse import (
     own_gauge_traces,
     rain_before_peak,
     select_events,
+    window_mean_temp,
 )
 from runoff.ragged import load_str_var, subset_events
 from runoff.usgs import BAD_QUALIFIERS
@@ -67,8 +69,8 @@ NC_DIR = None
 #   qualifier masking. None = STATIC_DIR / 'usgs_discharge.csv'.
 DISCHARGE_CSV = None
 
-# Reference drainage areas (STAID, DRAIN_SQKM).
-REF_AREA_CSV = Path(__file__).resolve().parents[2] / 'data' / 'gages2_1000km2.csv'
+# Reference drainage areas (STAID, DRAIN_SQKM). None = gages_csv in config.yaml.
+REF_AREA_CSV = None
 
 # Output directory for the cleaned dataset.
 #   None = STATIC_DIR.parent / (STATIC_DIR.name + '-clean').
@@ -95,6 +97,10 @@ PEAK_TOL_STEPS = 4
 #   Basin-mean rain (mm) in the RAIN_LOOKBACK_H hours up to the peak.
 MIN_RAIN_BEFORE_PEAK_MM = 5.0
 RAIN_LOOKBACK_H = 48.0
+#   Basin-mean air temperature (deg C) over the scored window. Windows below
+#   it are dropped as snow/frozen-ground events. None = keep all (the value
+#   is still written to events.csv as mean_temp_c).
+MIN_MEAN_TEMP_C = 0.0
 
 # zlib level for the output NetCDFs; 0 = uncompressed (fastest to load).
 COMPLEVEL = 0
@@ -133,9 +139,24 @@ def parse_args():
         default=MIN_RAIN_BEFORE_PEAK_MM,
     )
     p.add_argument('--rain-lookback-h', type=float, default=RAIN_LOOKBACK_H)
+    p.add_argument(
+        '--min-mean-temp-c',
+        type=float,
+        default=MIN_MEAN_TEMP_C,
+        help="drop windows whose scored-window basin-mean T is below this "
+        "(deg C); pass --keep-frozen to disable",
+    )
+    p.add_argument(
+        '--keep-frozen',
+        action='store_true',
+        help="keep windows regardless of temperature",
+    )
     p.add_argument('--complevel', type=int, default=COMPLEVEL)
     args = p.parse_args()
     args.nc_dir = args.nc_dir or args.static_dir
+    args.ref_area_csv = args.ref_area_csv or _DEFAULT_GAGES_CSV
+    if args.keep_frozen:
+        args.min_mean_temp_c = None
     args.discharge_csv = args.discharge_csv or (args.static_dir / 'usgs_discharge.csv')
     args.output_dir = args.output_dir or args.static_dir.parent / (
         args.static_dir.name + '-clean'
@@ -293,24 +314,34 @@ def cleanse() -> None:
         args.static_dir / 'divides.gpkg',
         columns=['divide_id', 'areasqkm'],
     )
+    divide_area = dict(zip(div['divide_id'], div['areasqkm']))
     rain = rain_before_peak(
         forcing_nc,
         meta['position'].to_numpy(),
         meta['peak_step'].to_numpy(),
         int(round(args.rain_lookback_h * 4)),
-        dict(zip(div['divide_id'], div['areasqkm'])),
+        divide_area,
+    )
+    temp = window_mean_temp(
+        forcing_nc,
+        meta['position'].to_numpy(),
+        args.warmup_steps,
+        max_steps,
+        divide_area,
     )
     kept, counts = select_events(
         events,
         meta,
         traces,
         rain,
+        temp,
         warmup_steps=args.warmup_steps,
         min_separation_h=args.min_peak_separation_h,
         peaks_per_year=args.peaks_per_year,
         min_obs_frac=args.min_obs_frac,
         peak_tol_steps=args.peak_tol_steps,
         min_rain_mm=args.min_rain_before_peak_mm,
+        min_mean_temp_c=args.min_mean_temp_c,
     )
     report['event_checks'] = counts
     kept = kept.sort_values('position').reset_index(drop=True)

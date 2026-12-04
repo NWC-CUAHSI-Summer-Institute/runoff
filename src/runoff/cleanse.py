@@ -9,6 +9,7 @@ needs no forcing re-extraction. Shared by engine/events/cleanse.py.
 
 import json
 import logging
+import warnings
 from pathlib import Path
 
 import geopandas as gpd
@@ -158,6 +159,57 @@ def own_gauge_traces(
     return out
 
 
+def basin_window_stat(
+    forcing_nc: Path,
+    positions: np.ndarray,
+    var: str,
+    s0: np.ndarray,
+    s1: np.ndarray,
+    stat: str,
+    divide_area: dict[str, float],
+) -> np.ndarray:
+    """Basin mean of a per-catchment window statistic, one value per event.
+
+    For event k (row positions[k] of the ragged forcing NetCDF), each
+    catchment's 'var' is reduced over time steps s0[k]:s1[k] ('sum' or
+    'mean', NaN-skipping), then averaged over the event's catchments weighted
+    by area (plain mean for catchments without an area).
+    """
+    if stat not in ('sum', 'mean'):
+        raise ValueError(f"Unknown stat '{stat}'; options are 'sum', 'mean'.")
+    reduce = np.nansum if stat == 'sum' else np.nanmean
+    out = np.full(len(positions), np.nan)
+    with netCDF4.Dataset(forcing_nc) as ds:
+        ptr = np.asarray(ds['cat_ptr'][:], dtype=np.int64)
+        divs = load_str_var(ds, 'divide_id')
+        w_all = np.array([divide_area.get(d, np.nan) for d in divs])
+        V = ds[var]
+        order = np.argsort(positions)
+        for a in range(0, len(order), 2000):
+            chunk = order[a : a + 2000]
+            lo = int(ptr[positions[chunk].min()])
+            hi = int(ptr[positions[chunk].max() + 1])
+            block = np.asarray(V[lo:hi], dtype=np.float64)
+            for k in chunk:
+                i = positions[k]
+                rows = slice(int(ptr[i]) - lo, int(ptr[i + 1]) - lo)
+                lo_s, hi_s = max(0, int(s0[k])), int(s1[k])
+                if hi_s <= lo_s:
+                    continue
+                with np.errstate(invalid='ignore'), warnings.catch_warnings():
+                    warnings.simplefilter('ignore', RuntimeWarning)
+                    vals = reduce(block[rows, lo_s:hi_s], axis=1)
+                w = w_all[int(ptr[i]) : int(ptr[i + 1])]
+                ok = np.isfinite(vals)
+                if not ok.any():
+                    continue
+                if np.isfinite(w[ok]).all() and w[ok].sum() > 0:
+                    out[k] = float(np.sum(vals[ok] * w[ok]) / w[ok].sum())
+                else:
+                    out[k] = float(vals[ok].mean())
+    return out
+
+
 def rain_before_peak(
     forcing_nc: Path,
     positions: np.ndarray,
@@ -165,35 +217,37 @@ def rain_before_peak(
     lookback_steps: int,
     divide_area: dict[str, float],
 ) -> np.ndarray:
-    """Basin-mean precipitation (mm) over the 'lookback_steps' up to each peak.
+    """Basin-mean precipitation (mm) over the 'lookback_steps' up to each peak."""
+    s1 = np.asarray(peak_steps, dtype=np.int64) + 1
+    return basin_window_stat(
+        forcing_nc,
+        positions,
+        'P',
+        s1 - lookback_steps,
+        s1,
+        'sum',
+        divide_area,
+    )
 
-    Basin mean is area-weighted over the event's catchments (plain mean for
-    catchments without an area).
-    """
-    out = np.full(len(positions), np.nan)
-    with netCDF4.Dataset(forcing_nc) as ds:
-        ptr = np.asarray(ds['cat_ptr'][:], dtype=np.int64)
-        divs = load_str_var(ds, 'divide_id')
-        w_all = np.array([divide_area.get(d, np.nan) for d in divs])
-        P = ds['P']
-        order = np.argsort(positions)
-        for a in range(0, len(order), 2000):
-            chunk = order[a : a + 2000]
-            lo = int(ptr[positions[chunk].min()])
-            hi = int(ptr[positions[chunk].max() + 1])
-            block = np.asarray(P[lo:hi])
-            for k in chunk:
-                i = positions[k]
-                rows = slice(int(ptr[i]) - lo, int(ptr[i + 1]) - lo)
-                s1 = int(peak_steps[k]) + 1
-                s0 = max(0, s1 - lookback_steps)
-                depth = np.nansum(block[rows, s0:s1], axis=1)
-                w = w_all[int(ptr[i]) : int(ptr[i + 1])]
-                if np.isfinite(w).all() and w.sum() > 0:
-                    out[k] = float(np.sum(depth * w) / w.sum())
-                elif depth.size:
-                    out[k] = float(depth.mean())
-    return out
+
+def window_mean_temp(
+    forcing_nc: Path,
+    positions: np.ndarray,
+    start_step: int,
+    n_steps: int,
+    divide_area: dict[str, float],
+) -> np.ndarray:
+    """Basin-mean air temperature (deg C) over steps start_step:n_steps of each window."""
+    n = len(positions)
+    return basin_window_stat(
+        forcing_nc,
+        positions,
+        'T',
+        np.full(n, start_step),
+        np.full(n, n_steps),
+        'mean',
+        divide_area,
+    )
 
 
 def select_events(
@@ -201,18 +255,21 @@ def select_events(
     forcing_meta: pd.DataFrame,
     traces: np.ndarray,
     rain_mm: np.ndarray,
+    mean_temp_c: np.ndarray,
     warmup_steps: int,
     min_separation_h: float,
     peaks_per_year,
     min_obs_frac: float,
     peak_tol_steps: int,
     min_rain_mm: float,
+    min_mean_temp_c=None,
 ) -> tuple[pd.DataFrame, dict]:
     """Apply the event checks; return the kept rows of 'forcing_meta' and counts.
 
-    'forcing_meta' (one row per candidate window, aligned with 'traces' and
-    'rain_mm') needs columns event_id, STAID, peak_time, peak_flow_cfs,
-    peak_step.
+    'forcing_meta' (one row per candidate window, aligned with 'traces',
+    'rain_mm' and 'mean_temp_c') needs columns event_id, STAID, peak_time,
+    peak_flow_cfs, peak_step. min_mean_temp_c = None skips the temperature
+    check (the column is still written).
     """
     counts = {'candidates': len(forcing_meta)}
 
@@ -243,6 +300,13 @@ def select_events(
     keep &= np.nan_to_num(rain_mm, nan=-1.0) >= min_rain_mm
     counts['rain_before_peak'] = int(keep.sum())
 
+    # 5. Not a winter window: snowmelt, rain on snow, frozen soil, and
+    #    ice-affected gauges are outside what the rainfall-runoff model and
+    #    the qualifier mask can handle.
+    if min_mean_temp_c is not None:
+        keep &= np.nan_to_num(mean_temp_c, nan=-np.inf) >= min_mean_temp_c
+    counts['above_freezing'] = int(keep.sum())
+
     kept = forcing_meta[keep].copy()
     kept['obs_frac'] = obs_frac[keep]
     # Observed peak of the scored window; can exceed the hydrotools label by a
@@ -252,8 +316,9 @@ def select_events(
         pd.to_datetime(kept['ts_start'], utc=True) + arg[keep] * STEP
     ).to_numpy()
     kept['rain_before_peak_mm'] = rain_mm[keep]
+    kept['mean_temp_c'] = mean_temp_c[keep]
 
-    # 5. N largest per gauge and water year, among events passing 1-4.
+    # 6. N largest per gauge and water year, among events passing 1-5.
     kept['water_year'] = pd.to_datetime(kept['peak_time'], utc=True).map(water_year)
     kept['peak_rank_wy'] = (
         kept.groupby(['STAID', 'water_year'])['peak_flow_cfs']
