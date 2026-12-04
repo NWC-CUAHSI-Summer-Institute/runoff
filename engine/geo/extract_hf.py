@@ -82,7 +82,9 @@ def collect_divide_ids_from_csv(csv_path: Path, column: str) -> list[str]:
 
 
 def load_seed_gages_from_csv(
-    csv_path: Path, staid_col: str, cat_col: str
+    csv_path: Path,
+    staid_col: str,
+    cat_col: str,
 ) -> pd.DataFrame:
     """Return unique (STAID, divide_id) pairs already snapped by engine/geo/_gage_to_cat.py.
 
@@ -235,8 +237,7 @@ def resolve_seed_divides(
         pd.concat(
             [hl_gages[hl_gages['STAID'].isin(fallback['STAID'])], fallback],
             ignore_index=True,
-        )
-        .drop_duplicates('STAID', keep='first')  # hydrolocations rows listed first
+        ).drop_duplicates('STAID', keep='first')  # hydrolocations rows listed first
     )
     return combined.rename(columns={'STAID': staid_col, 'cat_id': cat_col})
 
@@ -280,14 +281,15 @@ def find_gages_in_region(
         ['STAID', 'cat_id']
     ]
     combined = pd.concat([hl_gages, fallback], ignore_index=True).drop_duplicates(
-        'STAID', keep='first'
+        'STAID',
+        keep='first',
     )
 
     combined['divide_id'] = combined['cat_id'].map(_cat_to_int)
     combined = combined[combined['divide_id'].isin(node_ids)].reset_index(drop=True)
 
     area_map = dict(
-        conn.execute('SELECT divide_id, tot_drainage_areasqkm FROM divides').fetchall()
+        conn.execute('SELECT divide_id, tot_drainage_areasqkm FROM divides').fetchall(),
     )
     combined['DRAIN_SQKM'] = combined['cat_id'].map(area_map)
 
@@ -397,13 +399,18 @@ def extract_hf():
         seed_gages = pd.DataFrame(columns=[GAGE_STAID_COL, args.csv_column])
     else:
         seed_gages = load_seed_gages_from_csv(
-            args.csv, GAGE_STAID_COL, args.csv_column
+            args.csv,
+            GAGE_STAID_COL,
+            args.csv_column,
         )
         # Correct divides *before* seeding the upstream walk -- seeding from
         # an imprecise spatial snap can leave a gage's true (hydrolocation)
         # catchment just outside the reachable subgraph.
         seed_gages = resolve_seed_divides(
-            hl_gages, seed_gages, GAGE_STAID_COL, args.csv_column
+            hl_gages,
+            seed_gages,
+            GAGE_STAID_COL,
+            args.csv_column,
         )
         seed_ids = sorted(seed_gages[args.csv_column].unique())
 
@@ -418,7 +425,12 @@ def extract_hf():
 
     # find gages
     gages_df = find_gages_in_region(
-        conn, nodes, hl_gages, seed_gages, GAGE_STAID_COL, args.csv_column
+        conn,
+        nodes,
+        hl_gages,
+        seed_gages,
+        GAGE_STAID_COL,
+        args.csv_column,
     )
 
     # extract divide geometries

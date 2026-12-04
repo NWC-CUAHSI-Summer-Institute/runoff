@@ -160,7 +160,10 @@ def mrms_extract():
         events = events[events['event_id'].isin(EVENT_IDS)]
 
     seed_cat = (
-        events['STAID'].astype(str).str.zfill(8).map(gauge_divide_map)
+        events['STAID']
+        .astype(str)
+        .str.zfill(8)
+        .map(gauge_divide_map)
         .fillna(events['gage_cat-id'])
     )
     cat_vpu = catchments_master.set_index('divide_id')['vpuid']
