@@ -22,9 +22,10 @@ study_end: '2025-12-31'
 #    inside a HUC8 of interest.
 huc8_shp: ${root}/data/3-huc8_top15_old/shape/HUC8_US.shp
 
-# 6. USGS gage inventory (STAID, LAT_GAGE, LNG_GAGE), used by engine/events
-#    for the HUC8 gage spatial join.
-gages_csv: ${root}/data/gages2_1000km2.csv
+# 6. USGS gage inventory (STAID, LAT_GAGE, LNG_GAGE, DRAIN_SQKM), used by
+#    engine/events for the HUC8 gage spatial join and by engine/geo for the
+#    drainage-area check. Ships with the repo; ${repo} is the repo root.
+gages_csv: ${repo}/data/gages2_1000km2.csv
 
 # 7. Output directory for engine/events' per-HUC8 event extraction. Kept
 #    separate from events_csv, which may already carry columns added by

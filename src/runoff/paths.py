@@ -12,10 +12,13 @@ if not _CONFIG_PATH.exists():
 with open(_CONFIG_PATH) as f:
     _config = yaml.safe_load(f)
 
+# '${root}' is the user's data root; '${repo}' is this repository, for files
+# that ship with it (e.g. data/gages2_1000km2.csv).
 _root = str(_config['root']).rstrip('/')
+_repo = str(_REPO_ROOT)
 for _key, _value in _config.items():
     if isinstance(_value, str):
-        _config[_key] = _value.replace('${root}', _root)
+        _config[_key] = _value.replace('${root}', _root).replace('${repo}', _repo)
 
 HYDROFABRIC_GPKG = Path(_config['hydrofabric_gpkg'])
 EVENTS_CSV = Path(_config['events_csv'])
