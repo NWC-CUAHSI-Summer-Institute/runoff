@@ -8,6 +8,9 @@ r"""Merge AORC and MRMS 15-min NetCDFs into a single combined forcing file.
 Outputs:
     - Combined 15-min forcing NetCDF: P (from MRMS), T/PET (from AORC),
       ragged per-event catchments (cat_ptr gives each event's entry range).
+    - Hourly AORC warmup NetCDF subset to the same events in the same order
+      (aorc_hr_aligned.nc), so the two files can be paired by event_id or
+      by position.
 
 Edit the CONFIG block at the top of this file to set all options, or
 override per-invocation via CLI flags (see below).
@@ -25,6 +28,7 @@ import numpy as np
 from tqdm.auto import tqdm
 
 from runoff import CACHE_DIR, EVENTS_CSV
+from runoff.ragged import subset_events
 
 log = logging.getLogger('merge-forcing')
 
@@ -42,6 +46,12 @@ MRMS_NC = CACHE_DIR.parent / 'mrms_15min.nc'
 
 # Output combined forcing NetCDF.
 OUTPUT_NC = EVENTS_CSV.parent / 'forcing_15min.nc'
+
+# Output hourly warmup NetCDF: AORC_HR_NC subset to exactly the merged events,
+#   in the same order as OUTPUT_NC. aorc_hr.nc itself can hold events the merge
+#   drops (no MRMS match, window start mismatch), so pairing the two files by
+#   position gives events the wrong warmup. None = do not write it.
+OUTPUT_HR_NC = EVENTS_CSV.parent / 'aorc_hr_aligned.nc'
 
 # zlib compression level 1-9.
 COMPLEVEL = 4
@@ -96,6 +106,13 @@ def parse_args():
         type=Path,
         default=OUTPUT_NC,
         help="Output NetCDF path (default: %(default)s)",
+    )
+    parser.add_argument(
+        '--output-hr',
+        type=Path,
+        default=OUTPUT_HR_NC,
+        help="Output hourly warmup NetCDF, --aorc-hr subset to the merged events "
+        "in output order (default: %(default)s)",
     )
     parser.add_argument(
         '--complevel',
@@ -395,6 +412,10 @@ def merge_forcing() -> None:
     nc_mrms.close()
     nc_out.close()
     log.info('Done -> %s', args.output)
+
+    if args.output_hr is not None:
+        log.info('Writing hourly warmup aligned to %d merged events ...', n_events)
+        subset_events(args.aorc_hr, args.output_hr, event_ids, complevel=args.complevel)
     log.info('%d events, %d event-catchment entries (ragged)', n_events, total_entries)
 
 
