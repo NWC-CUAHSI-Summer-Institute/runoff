@@ -1,8 +1,15 @@
 r"""Assign hydrofabric catchment (divide) IDs to USGS gages by lat/lon.
 
-- Snaps each gage point to the nearest hydrofabric flowpath
+- Snaps each gage point to a hydrofabric flowpath: the nearest one, or, when
+    REF_AREA_CSV is set, the nearby flowpath whose tot_drainage_areasqkm best
+    matches the gage's reference (GAGES-II) drainage area
+    (see runoff.basins.area_snap)
 - maps flowpath to its containing divide, adding a `gage_cat-id` column
-    (cat-XXXXX) to the input CSV.
+    (cat-XXXXX) to the input CSV, plus area diagnostics
+    (gage_snap_status, gage_ref_area_km2, gage_hf_area_km2, gage_area_ratio).
+
+Nearest-flowpath snapping put 1 in 5 study gages on a side catchment or the
+wrong branch at a confluence (e.g. 01476480: 3.0 vs 78.4 km2).
 
 Edit the CONFIG block at the top of this file to set all options, or
 override per-invocation via CLI flags (see below).
@@ -15,7 +22,12 @@ from pathlib import Path
 import geopandas as gpd
 import pandas as pd
 
-from runoff import EVENTS_CSV as _DEFAULT_EVENTS_CSV, HYDROFABRIC_GPKG
+from runoff import (
+    EVENTS_CSV as _DEFAULT_EVENTS_CSV,
+    GAGES_CSV as _DEFAULT_GAGES_CSV,
+    HYDROFABRIC_GPKG,
+)
+from runoff.basins import AREA_TOL, area_snap, load_ref_areas
 
 log = logging.getLogger('gage-to-cat')
 
@@ -28,12 +40,22 @@ STAID_COL = 'STAID'
 LAT_COL = 'gage_lat'
 LON_COL = 'gage_lon'
 
+# Reference drainage areas (CSV with STAID, DRAIN_SQKM; GAGES-II).
+#   None = default gages_csv set in runoff config. Use --no-area-snap to snap
+#   to the nearest flowpath instead.
+REF_AREA_CSV = None
+
+# Area snapping: search radius (m) and relative area tolerance.
+SNAP_RADIUS_M = 2000.0
+AREA_TOLERANCE = AREA_TOL
+
 # Output CSV path (CSV_PATH plus a gage_cat-id column).
 #   None -- defaults to EVENTS_CSV's own directory.
 OUTPUT_CSV = None
 # -------------------------- #
 
 EVENTS_CSV = EVENTS_CSV or _DEFAULT_EVENTS_CSV
+REF_AREA_CSV = REF_AREA_CSV or _DEFAULT_GAGES_CSV
 OUTPUT_CSV = OUTPUT_CSV or (EVENTS_CSV.parent / 'events_with_cat_id.csv')
 
 
@@ -53,11 +75,12 @@ def read_hydrofabric(hydrofabric_gpkg: str) -> tuple[pd.DataFrame, gpd.GeoDataFr
     flowpaths = gpd.read_file(
         gpkg,
         layer='flowpaths',
-        columns=['id', 'geometry'],
+        columns=['id', 'divide_id', 'tot_drainage_areasqkm', 'geometry'],
     )
     network['id'] = network['id'].astype(str)
     network['divide_id'] = network['divide_id'].astype(str)
     flowpaths['id'] = flowpaths['id'].astype(str)
+    flowpaths['divide_id'] = flowpaths['divide_id'].astype(str)
     return network, flowpaths
 
 
@@ -68,10 +91,61 @@ def assign_gage_catchments(
     staid_col: str,
     lat_col: str,
     lon_col: str,
+    ref_areas: dict[str, float] | None = None,
+    radius_m: float = SNAP_RADIUS_M,
+    tol: float = AREA_TOLERANCE,
 ) -> pd.DataFrame:
-    """Snap gages to the nearest flowpath and map to `gage_cat-id`."""
+    """Snap gages to a flowpath and map to `gage_cat-id`.
+
+    With 'ref_areas', each unique gage is snapped by drainage area (see
+    runoff.basins.area_snap); otherwise to the nearest flowpath.
+    """
     gages = gages.copy()
     gages[staid_col] = gages[staid_col].astype(str).str.strip().str.zfill(8)
+
+    if ref_areas is not None:
+        uniq = gages.drop_duplicates(staid_col)
+        uniq_gdf = gpd.GeoDataFrame(
+            uniq[[staid_col]],
+            geometry=gpd.points_from_xy(uniq[lon_col], uniq[lat_col]),
+            crs='EPSG:4326',
+        )
+        snap = area_snap(
+            uniq_gdf,
+            flowpaths,
+            ref_areas,
+            staid_col=staid_col,
+            radius_m=radius_m,
+            tol=tol,
+        ).rename(
+            columns={
+                'STAID': staid_col,
+                'flowpath_id': 'gage_flowpath-id',
+                'divide_id': 'gage_cat-id',
+                'snap_dist_m': 'gage_snap_dist_m',
+                'snap_status': 'gage_snap_status',
+                'ref_area_km2': 'gage_ref_area_km2',
+                'hf_area_km2': 'gage_hf_area_km2',
+                'area_ratio': 'gage_area_ratio',
+            },
+        )
+        drop = [c for c in snap.columns if c != staid_col and c in gages.columns]
+        out = gages.drop(columns=drop).merge(
+            snap.drop(columns=['nearest_divide_id']),
+            on=staid_col,
+            how='left',
+        )
+        bad = snap.loc[snap['gage_snap_status'] == 'area_mismatch', staid_col]
+        if len(bad):
+            log.warning(
+                '%d gage(s) have no flowpath within %.0f m whose area is within '
+                '%.0f%% of the reference: %s',
+                len(bad),
+                radius_m,
+                100 * tol,
+                sorted(bad),
+            )
+        return out
 
     gages_gdf = gpd.GeoDataFrame(
         gages,
@@ -136,6 +210,29 @@ def parse_args():
         help='Longitude column name (default: %(default)s)',
     )
     parser.add_argument(
+        '--ref-area-csv',
+        type=Path,
+        default=REF_AREA_CSV,
+        help='Reference drainage areas, STAID + DRAIN_SQKM (default: %(default)s)',
+    )
+    parser.add_argument(
+        '--no-area-snap',
+        action='store_true',
+        help='Snap to the nearest flowpath, ignoring drainage area',
+    )
+    parser.add_argument(
+        '--snap-radius-m',
+        type=float,
+        default=SNAP_RADIUS_M,
+        help='Area-snap search radius in meters (default: %(default)s)',
+    )
+    parser.add_argument(
+        '--area-tol',
+        type=float,
+        default=AREA_TOLERANCE,
+        help='Relative drainage-area tolerance (default: %(default)s)',
+    )
+    parser.add_argument(
         '--output',
         type=Path,
         default=OUTPUT_CSV,
@@ -159,6 +256,9 @@ def gage_to_cat():
         args.staid_col,
         args.lat_col,
         args.lon_col,
+        ref_areas=None if args.no_area_snap else load_ref_areas(args.ref_area_csv),
+        radius_m=args.snap_radius_m,
+        tol=args.area_tol,
     )
 
     args.output.parent.mkdir(parents=True, exist_ok=True)

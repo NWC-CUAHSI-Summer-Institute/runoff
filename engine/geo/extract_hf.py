@@ -3,6 +3,10 @@ r"""Extract/subset CONUS NextGen Hydrofabric for flash-flood event sims.
 - Reads divide IDs from a CSV column
 - subsets Hydrofabric to catchments plus full upstream network
 - derives river topology DAG
+- checks each seed gage's modeled upstream area against its reference
+    (GAGES-II) drainage area; where the hydrofabric graph misses upstream
+    links, fills the network from the gage's NLDI basin polygon
+    (runoff.basins.nldi_upstream) and links the added pieces to the outlet
 - locates USGS gages within the region
 - writes everything needed for dMG (differentiable model) runtime (see
 https://github.com/mhpi/generic_deltamodel).
@@ -20,9 +24,23 @@ import sqlite3
 from pathlib import Path
 
 import geopandas as gpd
+import numpy as np
 import pandas as pd
 
-from runoff import CACHE_DIR, EVENTS_CSV as _DEFAULT_EVENTS_CSV, HYDROFABRIC_GPKG
+from runoff import (
+    CACHE_DIR,
+    EVENTS_CSV as _DEFAULT_EVENTS_CSV,
+    GAGES_CSV as _DEFAULT_GAGES_CSV,
+    HYDROFABRIC_GPKG,
+)
+from runoff.basins import (
+    AREA_TOL,
+    area_ok,
+    invert_graph,
+    load_nldi_basin,
+    load_ref_areas,
+    nldi_upstream,
+)
 from runoff.utils import build_upstream_graph, expand_upstream
 
 log = logging.getLogger('hf-extract')
@@ -45,9 +63,27 @@ OUTPUT_DIR = CACHE_DIR.parent
 # True -- expand seed divides to their full upstream network.
 # False -- only keep the seed divide IDs, no upstream expansion.
 UPSTREAM = True
+
+# Reference drainage areas (CSV with STAID, DRAIN_SQKM; GAGES-II) for the
+# per-gage area check. None = default gages_csv set in runoff config.
+REF_AREA_CSV = None
+
+# Relative tolerance on modeled upstream area / reference area. Seed gages
+# outside it are listed in excluded_gauges.json (key 'excluded_gauges_area',
+# read by dMG's path_excl_gauges with excl_gauges_strictness: area).
+AREA_TOLERANCE = AREA_TOL
+
+# NLDI basin polygons (<STAID>.json GeoJSON, see engine/gages/fetch_basins.py)
+# used to fill upstream networks the hydrofabric graph leaves short.
+#   None = no NLDI fill.
+NLDI_BASIN_DIR = Path(__file__).resolve().parents[2] / 'assets' / 'data' / 'basin'
+
+# Minimum fraction of a divide's area inside the NLDI basin to add it.
+MIN_BASIN_OVERLAP = 0.5
 # -------------------------- #
 
 EVENTS_CSV = EVENTS_CSV or _DEFAULT_EVENTS_CSV
+REF_AREA_CSV = REF_AREA_CSV or _DEFAULT_GAGES_CSV
 
 
 def _cat_to_int(cat_id: str) -> int:
@@ -160,6 +196,110 @@ def build_full_upstream_network(
     return nodes, subgraph_edges
 
 
+def build_gauge_networks(
+    hf_path: str,
+    seed_gages: pd.DataFrame,
+    staid_col: str,
+    cat_col: str,
+    ref_areas: dict[str, float],
+    tol: float,
+    basin_dir: Path | None,
+    min_overlap: float,
+) -> tuple[set[int], list[tuple[int, int]], list[tuple[int, int]], pd.DataFrame]:
+    """Per-gage upstream networks with an area check and NLDI fill.
+
+    Each seed gage's network is its hydrofabric graph walk. If the summed
+    divide area falls short of the reference area by more than 'tol' and an
+    NLDI basin is available, divides inside the basin are added (see
+    runoff.basins.nldi_upstream), with synthetic edges to the outlet.
+
+    Returns
+    -------
+    set[int]
+        All divide IDs (integers) in the union of the gage networks.
+    list[tuple[int, int]]
+        Hydrofabric edges within the union, plus synthetic edges.
+    list[tuple[int, int]]
+        The synthetic (added piece -> outlet) edges alone.
+    pd.DataFrame
+        Per-gage report: STAID, divide_id, REF_SQKM, MODEL_SQKM, AREA_RATIO,
+        AREA_OK, UPSTREAM_SOURCE ('graph' or 'graph+nldi'), N_SYNTHETIC.
+    """
+    graph = build_upstream_graph(hf_path)
+    downstream = invert_graph(graph)
+    conn = sqlite3.connect(hf_path)
+    area = dict(conn.execute('SELECT divide_id, areasqkm FROM divides').fetchall())
+    conn.close()
+
+    members_all: set[str] = set()
+    synthetic: list[tuple[str, str]] = []
+    rows = []
+    for staid, outlet in zip(seed_gages[staid_col], seed_gages[cat_col]):
+        members = expand_upstream([outlet], graph)
+        ref = ref_areas.get(staid, np.nan)
+        model = sum(area.get(d, 0.0) for d in members)
+        source, n_syn = 'graph', 0
+        if model < (1.0 - tol) * ref:
+            basin = load_nldi_basin(basin_dir, staid)
+            if basin is not None:
+                divs = gpd.read_file(
+                    hf_path,
+                    layer='divides',
+                    columns=['divide_id', 'geometry'],
+                    bbox=gpd.GeoSeries([basin], crs='EPSG:4326'),
+                )
+                filled, syn = nldi_upstream(
+                    outlet,
+                    graph,
+                    downstream,
+                    divs,
+                    basin,
+                    min_overlap=min_overlap,
+                )
+                filled_area = sum(area.get(d, 0.0) for d in filled)
+                if abs(filled_area / ref - 1.0) < abs(model / ref - 1.0):
+                    members, model = filled, filled_area
+                    source, n_syn = 'graph+nldi', len(syn)
+                    synthetic.extend(syn)
+        members_all |= members
+        ratio = model / ref if ref > 0 else np.nan
+        rows.append(
+            {
+                'STAID': staid,
+                'divide_id': outlet,
+                'REF_SQKM': ref,
+                'MODEL_SQKM': model,
+                'AREA_RATIO': ratio,
+                'AREA_OK': area_ok(ratio, tol),
+                'UPSTREAM_SOURCE': source,
+                'N_SYNTHETIC': n_syn,
+            },
+        )
+
+    report = pd.DataFrame(rows)
+    edges = [
+        (_cat_to_int(up), _cat_to_int(dn))
+        for dn, ups in graph.items()
+        if dn in members_all
+        for up in ups
+        if up in members_all
+    ]
+    syn_edges = [(_cat_to_int(u), _cat_to_int(d)) for u, d in synthetic]
+    edges += syn_edges
+    nodes = {_cat_to_int(d) for d in members_all}
+    log.info(
+        'Gage networks: %d nodes, %d edges (%d synthetic); area OK for %d/%d '
+        'gages, NLDI fill used for %d',
+        len(nodes),
+        len(edges),
+        len(synthetic),
+        int(report['AREA_OK'].sum()),
+        len(report),
+        int((report['UPSTREAM_SOURCE'] == 'graph+nldi').sum()),
+    )
+    return nodes, edges, syn_edges, report
+
+
 def resolve_hydrolocation_gages(conn: sqlite3.Connection) -> pd.DataFrame:
     """All USGS-gage hydrolocations in the hydrofabric, joined to their divide.
 
@@ -203,6 +343,8 @@ def resolve_seed_divides(
     seed_gages: pd.DataFrame,
     staid_col: str,
     cat_col: str,
+    tot_area: dict[str, float] | None = None,
+    ref_areas: dict[str, float] | None = None,
 ) -> pd.DataFrame:
     """Correct each seed gage's divide: hydrolocations when available, else its spatial snap.
 
@@ -224,6 +366,13 @@ def resolve_seed_divides(
     cat_col
         Name of the snapped divide-ID column in `seed_gages`; overwritten
         in the returned frame with the resolved divide.
+    tot_area
+        Optional divide_id -> tot_drainage_areasqkm. With 'ref_areas', a
+        gage keeps whichever of its hydrolocation and CSV divides has the
+        drainage area closer to its reference area (hydrolocations can be
+        wrong too, e.g. on the side channel at a confluence).
+    ref_areas
+        Optional reference drainage area (km2) by zero-padded STAID.
 
     Returns
     -------
@@ -233,12 +382,19 @@ def resolve_seed_divides(
     fallback = seed_gages.rename(columns={staid_col: 'STAID', cat_col: 'cat_id'})[
         ['STAID', 'cat_id']
     ]
-    combined = (
-        pd.concat(
-            [hl_gages[hl_gages['STAID'].isin(fallback['STAID'])], fallback],
-            ignore_index=True,
-        ).drop_duplicates('STAID', keep='first')  # hydrolocations rows listed first
+    combined = pd.concat(
+        [hl_gages[hl_gages['STAID'].isin(fallback['STAID'])], fallback],
+        ignore_index=True,
     )
+    if tot_area is not None and ref_areas is not None:
+        ref = combined['STAID'].map(ref_areas)
+        err = np.abs(np.log(combined['cat_id'].map(tot_area) / ref))
+        # Rows without a usable area keep the old preference order.
+        combined['_err'] = err.fillna(np.inf)
+        combined['_order'] = np.arange(len(combined))
+        combined = combined.sort_values(['STAID', '_err', '_order'])
+        combined = combined.drop(columns=['_err', '_order'])
+    combined = combined.drop_duplicates('STAID', keep='first')
     return combined.rename(columns={'STAID': staid_col, 'cat_id': cat_col})
 
 
@@ -252,9 +408,11 @@ def find_gages_in_region(
 ) -> pd.DataFrame:
     """Return every USGS gage (hydrofabric-wide) whose divide is in node_ids.
 
-    `seed_gages` (already resolved by `resolve_seed_divides`) is folded in
-    on top so our own event/study gages are always present even when they
-    have no `hydrolocations` row (see `resolve_hydrolocation_gages`).
+    `seed_gages` (already resolved by `resolve_seed_divides`) take precedence
+    over `hydrolocations` rows, so our own event/study gages are always
+    present and keep the divide their upstream network was built from, even
+    when they have no `hydrolocations` row (see
+    `resolve_hydrolocation_gages`) or that row points at a different divide.
 
     Parameters
     ----------
@@ -280,7 +438,7 @@ def find_gages_in_region(
     fallback = seed_gages.rename(columns={staid_col: 'STAID', cat_col: 'cat_id'})[
         ['STAID', 'cat_id']
     ]
-    combined = pd.concat([hl_gages, fallback], ignore_index=True).drop_duplicates(
+    combined = pd.concat([fallback, hl_gages], ignore_index=True).drop_duplicates(
         'STAID',
         keep='first',
     )
@@ -375,6 +533,30 @@ def parse_args():
         help='Expand to full upstream network (default: on)',
     )
     parser.add_argument(
+        '--ref-area-csv',
+        type=Path,
+        default=REF_AREA_CSV,
+        help='Reference drainage areas, STAID + DRAIN_SQKM (default: %(default)s)',
+    )
+    parser.add_argument(
+        '--area-tol',
+        type=float,
+        default=AREA_TOLERANCE,
+        help='Relative drainage-area tolerance (default: %(default)s)',
+    )
+    parser.add_argument(
+        '--nldi-basin-dir',
+        type=Path,
+        default=NLDI_BASIN_DIR,
+        help='Directory of <STAID>.json NLDI basins (default: %(default)s)',
+    )
+    parser.add_argument(
+        '--min-basin-overlap',
+        type=float,
+        default=MIN_BASIN_OVERLAP,
+        help='Min divide area fraction inside an NLDI basin (default: %(default)s)',
+    )
+    parser.add_argument(
         '--no-upstream',
         dest='upstream',
         action='store_false',
@@ -406,18 +588,38 @@ def extract_hf():
         # Correct divides *before* seeding the upstream walk -- seeding from
         # an imprecise spatial snap can leave a gage's true (hydrolocation)
         # catchment just outside the reachable subgraph.
+        ref_areas = load_ref_areas(args.ref_area_csv)
+        tot_area = dict(
+            conn.execute(
+                'SELECT divide_id, tot_drainage_areasqkm FROM divides',
+            ).fetchall(),
+        )
         seed_gages = resolve_seed_divides(
             hl_gages,
             seed_gages,
             GAGE_STAID_COL,
             args.csv_column,
+            tot_area=tot_area,
+            ref_areas=ref_areas,
         )
         seed_ids = sorted(seed_gages[args.csv_column].unique())
 
     log.info('Seed divide IDs: %d', len(seed_ids))
 
     # build network subgraph
-    if args.upstream:
+    area_report, syn_edges = None, []
+    if args.upstream and not args.divide_ids:
+        nodes, edges, syn_edges, area_report = build_gauge_networks(
+            str(args.gpkg),
+            seed_gages,
+            GAGE_STAID_COL,
+            args.csv_column,
+            ref_areas,
+            args.area_tol,
+            args.nldi_basin_dir,
+            args.min_basin_overlap,
+        )
+    elif args.upstream:
         nodes, edges = build_full_upstream_network(str(args.gpkg), seed_ids)
     else:
         nodes = {_cat_to_int(d) for d in seed_ids}
@@ -457,6 +659,9 @@ def extract_hf():
 
     topo_path = args.output_dir / 'topology.json'
     topo = build_topology_json(nodes, edges, gages_df)
+    if syn_edges:
+        # Also listed in 'edges'; kept separately so they can be told apart.
+        topo['synthetic_edges'] = [[int(u), int(d)] for u, d in syn_edges]
     with open(topo_path, 'w') as f:
         json.dump(topo, f)
     log.info(
@@ -466,6 +671,28 @@ def extract_hf():
         len(topo['edges']),
         len(topo['gage_hf']),
     )
+
+    if area_report is not None:
+        gages_df = gages_df.merge(
+            area_report.drop(columns=['divide_id']),
+            on='STAID',
+            how='left',
+        )
+        bad = sorted(area_report.loc[~area_report['AREA_OK'], 'STAID'])
+        excl_path = args.output_dir / 'excluded_gauges.json'
+        with open(excl_path, 'w') as f:
+            json.dump(
+                {
+                    'description': (
+                        f"Seed gages whose modeled upstream area is not within "
+                        f"{100 * args.area_tol:.0f}% of the reference area"
+                    ),
+                    'excluded_gauges_area': bad,
+                },
+                f,
+                indent=2,
+            )
+        log.info('Wrote %s (%d gages outside area tolerance)', excl_path, len(bad))
 
     gauges_path = args.output_dir / 'gauges.csv'
     gages_df.to_csv(gauges_path, index=False)
