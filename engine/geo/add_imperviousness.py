@@ -13,6 +13,12 @@ attribute. This step:
 - writes it to attributes.nc as VAR_NAME, aligned by divide_id. Existing
   variables are untouched; an existing VAR_NAME is overwritten.
 
+attributes.nc can list catchments that divides.gpkg lacks (Upper Neuse: 350
+vs 277); their polygons are read from the CONUS hydrofabric (config
+hydrofabric_gpkg). With --tercile-onehot, urban_low / urban_med / urban_high
+are also (re)written as one-hot terciles of VAR_NAME within the dataset, the
+encoding the earlier Upper Neuse script used.
+
 The model only uses the new attribute once VAR_NAME is listed in the
 observations config's all_attributes and the model's attribute lists.
 
@@ -29,8 +35,9 @@ from pathlib import Path
 import geopandas as gpd
 import netCDF4
 import numpy as np
+import pandas as pd
 
-from runoff import EVENTS_CSV as _DEFAULT_EVENTS_CSV
+from runoff import EVENTS_CSV as _DEFAULT_EVENTS_CSV, HYDROFABRIC_GPKG
 from runoff.imperv import catchment_impervious
 
 log = logging.getLogger('add-imperviousness')
@@ -64,6 +71,12 @@ def parse_args():
     p.add_argument('--cache-dir', type=Path, default=CACHE_DIR)
     p.add_argument('--year', type=int, default=NLCD_YEAR)
     p.add_argument('--var-name', default=VAR_NAME)
+    p.add_argument('--hydrofabric-gpkg', type=Path, default=HYDROFABRIC_GPKG)
+    p.add_argument(
+        '--tercile-onehot',
+        action='store_true',
+        help="also write urban_low/urban_med/urban_high tercile one-hots",
+    )
     args = p.parse_args()
     args.cache_dir = args.cache_dir or (args.static_dir / 'cache' / 'nlcd')
     return args
@@ -78,14 +91,30 @@ def add_imperviousness() -> None:
     with netCDF4.Dataset(attrs_nc) as ds:
         nc_ids = [str(d) for d in ds['divide_id'][:]]
     div = gpd.read_file(args.static_dir / 'divides.gpkg', columns=['divide_id'])
-    div = div.drop_duplicates('divide_id').set_index('divide_id')
+    div = div.drop_duplicates('divide_id').set_index('divide_id').to_crs(5070)
     missing = sorted(set(nc_ids) - set(div.index))
     if missing:
-        raise ValueError(
-            f"{len(missing)} attributes.nc catchments are not in divides.gpkg, "
-            f"e.g. {missing[:5]}.",
+        log.info(
+            "%d attributes.nc catchments not in divides.gpkg; reading them from %s",
+            len(missing),
+            args.hydrofabric_gpkg,
         )
-    div = div.loc[nc_ids].reset_index()
+        id_list = ', '.join(f"'{d}'" for d in missing)
+        extra = gpd.read_file(
+            args.hydrofabric_gpkg,
+            layer='divides',
+            columns=['divide_id'],
+            where=f'divide_id IN ({id_list})',
+        )
+        extra = extra.drop_duplicates('divide_id').set_index('divide_id').to_crs(5070)
+        div = pd.concat([div, extra])
+        still = sorted(set(nc_ids) - set(div.index))
+        if still:
+            raise ValueError(
+                f"{len(still)} attributes.nc catchments are in neither divides.gpkg "
+                f"nor the hydrofabric, e.g. {still[:5]}.",
+            )
+    div = gpd.GeoDataFrame(div.loc[nc_ids].reset_index(), crs=div.crs)
 
     imperv = catchment_impervious(div, args.cache_dir, year=args.year)
     n_nan = int(np.isnan(imperv).sum())
@@ -104,6 +133,24 @@ def add_imperviousness() -> None:
         v.units = 'percent'
         v.long_name = f"Catchment mean impervious surface (NLCD {args.year}, MRLC WCS)"
         v[:] = imperv.astype(np.float32)
+        if args.tercile_onehot:
+            t1, t2 = np.percentile(imperv, [100 / 3, 200 / 3])
+            classes = {
+                'urban_low': imperv < t1,
+                'urban_med': (imperv >= t1) & (imperv < t2),
+                'urban_high': imperv >= t2,
+            }
+            for name, flag in classes.items():
+                if name in ds.variables:
+                    v = ds[name]
+                else:
+                    v = ds.createVariable(name, 'f4', ds['divide_id'].dimensions)
+                v.long_name = (
+                    f"One-hot {name.split('_')[1]} tercile of {args.var_name} "
+                    f"(cutoffs {t1:.2f}, {t2:.2f} %)"
+                )
+                v[:] = flag.astype(np.float32)
+            log.info("Wrote urban_* terciles (cutoffs %.2f, %.2f %%)", t1, t2)
 
     q = np.percentile(imperv, [0, 25, 50, 75, 90, 100])
     log.info(

@@ -1,5 +1,11 @@
 """Convert a USGS discharge CSV to an event-indexed NetCDF.
 
+Writes one trace per event, at the event's own outlet gauge (event_gage_id
+in the forcing file): streamflow (event, time_step) plus event_id,
+event_gage_id, ts_start, ts_end (runoff.streamflow_nc). The older dense
+(event, time_step, gauge) layout stored every gauge in every window (25 GB
+for the HUC8 set); convert old files with compact_streamflow.py.
+
 Values below 0 (negative flows and the NWIS -999999 sentinel) are masked to
 NaN, and so are values carrying a BAD_QUALIFIERS code when the CSV has a
 'qualifiers' column (see runoff.usgs.mask_discharge).
@@ -16,6 +22,7 @@ import numpy as np
 import pandas as pd
 
 from runoff import EVENTS_CSV, _EPOCH
+from runoff.streamflow_nc import write_event_streamflow
 from runoff.usgs import BAD_QUALIFIERS, mask_discharge
 
 log = logging.getLogger('usgs-to-events')
@@ -105,6 +112,10 @@ def to_events() -> None:
     nc_f = netCDF4.Dataset(args.forcing, 'r')
 
     event_ids = _load_str_var(nc_f, 'event_id')
+    event_gauges = np.array(
+        [str(g).zfill(8) for g in _load_str_var(nc_f, 'event_gage_id')],
+        dtype=object,
+    )
     ts_starts = np.array(nc_f.variables['ts_start'][:], dtype=np.float64)
     ts_ends = np.array(nc_f.variables['ts_end'][:], dtype=np.float64)
     n_steps_arr = np.array(nc_f.variables['n_steps'][:], dtype=np.int32)
@@ -130,26 +141,22 @@ def to_events() -> None:
     df_raw['STAID'] = df_raw['STAID'].astype(str).str.zfill(8)
     df_raw['datetime'] = df_raw['datetime'].dt.tz_localize('UTC')
 
-    # pivot: rows = datetime, columns = STAID
-    df_wide = df_raw.pivot_table(
-        index='datetime',
-        columns='STAID',
-        values='discharge_cfs',
-        aggfunc='mean',
-    )
-    df_wide.sort_index(inplace=True)
+    # One sorted series per gauge (mean over duplicate timestamps).
+    series = {}
+    for g, sub in df_raw.groupby('STAID'):
+        q = sub.groupby('datetime')['discharge_cfs'].mean().sort_index()
+        series[g] = (q.index, q.to_numpy(dtype=np.float32))
+    log.info('CSV: %d gauges', len(series))
 
-    gauge_ids: list[str] = list(df_wide.columns)
-    n_gauges = len(gauge_ids)
-    log.info('CSV: %d gauges, %d 15-min timesteps', n_gauges, len(df_wide))
-
-    obs_times = df_wide.index  # DatetimeIndex, UTC-aware
-
-    streamflow = np.full((n_events, max_steps, n_gauges), np.nan, dtype=np.float32)
-
+    streamflow = np.full((n_events, max_steps), np.nan, dtype=np.float32)
+    no_gauge = 0
     for e_idx in range(n_events):
         ns = int(n_steps_arr[e_idx])
+        gauge_series = series.get(event_gauges[e_idx])
         if ns <= 0:
+            continue
+        if gauge_series is None:
+            no_gauge += 1
             continue
 
         t_start = _minutes_to_timestamp(ts_starts[e_idx])
@@ -157,81 +164,32 @@ def to_events() -> None:
         times_15min = pd.date_range(start=t_start, end=t_end, freq='15min')
         n_window = min(ns, len(times_15min), max_steps)
 
-        # searchsorted for bulk alignment: O(n_window * log N) vs O(N^2)
+        # searchsorted for bulk alignment: O(n_window * log N)
+        obs_times, obs_vals = gauge_series
         match_idx = obs_times.searchsorted(times_15min[:n_window])
         valid = match_idx < len(obs_times)
         exact = valid & (
             obs_times[np.where(valid, match_idx, 0)] == times_15min[:n_window]
         )
+        if exact.any():
+            streamflow[e_idx, np.flatnonzero(exact)] = obs_vals[match_idx[exact]]
 
-        if not exact.any():
-            continue
+        if (e_idx + 1) % 1000 == 0 or e_idx == n_events - 1:
+            log.info('event %d/%d', e_idx + 1, n_events)
 
-        src_rows = match_idx[exact]
-        dst_steps = np.where(exact)[0]
-
-        chunk = df_wide.iloc[src_rows].values.astype(np.float32)
-        streamflow[e_idx, dst_steps, :] = chunk
-
-        if (e_idx + 1) % 50 == 0 or e_idx == n_events - 1:
-            coverage = exact.sum()
-            log.info(
-                'event %d/%d: %d/%d timesteps matched',
-                e_idx + 1,
-                n_events,
-                coverage,
-                n_window,
-            )
-
-    Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-    nc_out = netCDF4.Dataset(args.output, 'w', format='NETCDF4')
-    nc_out.createDimension('event', n_events)
-    nc_out.createDimension('time_step', max_steps)
-    nc_out.createDimension('gauge', n_gauges)
-
-    v = nc_out.createVariable('event_id', str, ('event',))
-    v.long_name = "event ID (matches forcing_15min.nc)"
-    v[:] = np.array(event_ids, dtype=object)
-
-    v = nc_out.createVariable('ts_start', 'f8', ('event',))
-    v.units = "minutes since 1970-01-01 00:00:00 UTC"
-    v.long_name = "start of the 15-min event window"
-    v[:] = ts_starts
-
-    v = nc_out.createVariable('ts_end', 'f8', ('event',))
-    v.units = "minutes since 1970-01-01 00:00:00 UTC"
-    v.long_name = "end of the 15-min event window"
-    v[:] = ts_ends
-
-    v = nc_out.createVariable('gauge_id', str, ('gauge',))
-    v.long_name = "zero-padded 8-digit USGS STAID"
-    v[:] = np.array(gauge_ids, dtype=object)
-
-    chunk_e = min(n_events, 16)
-    chunk_g = min(n_gauges, 64)
-
-    v_sf = nc_out.createVariable(
-        'streamflow',
-        'f4',
-        ('event', 'time_step', 'gauge'),
-        fill_value=np.nan,
-        zlib=True,
+    if no_gauge:
+        log.warning('%d events have no discharge for their gauge.', no_gauge)
+    write_event_streamflow(
+        args.output,
+        event_ids,
+        event_gauges,
+        ts_starts,
+        ts_ends,
+        streamflow,
         complevel=args.complevel,
-        chunksizes=(chunk_e, max_steps, chunk_g),
     )
-    v_sf.units = 'cfs'
-    v_sf.long_name = "USGS discharge"
-    v_sf.coordinates = "event_id ts_start ts_end gauge_id"
-    v_sf[:] = streamflow
-
-    nc_out.close()
     log.info('Done -> %s', args.output)
-    log.info(
-        'Shape: (%d events, %d time_steps, %d gauges)',
-        n_events,
-        max_steps,
-        n_gauges,
-    )
+    log.info('Shape: (%d events, %d time_steps)', n_events, max_steps)
 
 
 if __name__ == '__main__':

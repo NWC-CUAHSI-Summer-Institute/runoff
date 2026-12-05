@@ -72,8 +72,10 @@ FRESH_START = False
 EVENTS_CSV = EVENTS_CSV or _DEFAULT_EVENTS_CSV
 CACHE_DIR = CACHE_DIR or _DEFAULT_CACHE_DIR
 
-# Output NetCDF path for merged hourly MRMS precipitation.
-OUT_NC = CACHE_DIR / 'mrms_60min.nc'
+# Output NetCDF path for merged hourly MRMS precipitation. Sits next to
+#   aorc_60min.nc in CACHE_DIR's parent, where merge_15min.py
+#   --timestep-min 60 reads it.
+OUT_NC = CACHE_DIR.parent / 'mrms_60min.nc'
 
 
 def parse_args():

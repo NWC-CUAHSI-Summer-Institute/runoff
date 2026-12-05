@@ -91,8 +91,9 @@ EVENTS_CSV = EVENTS_CSV or _DEFAULT_EVENTS_CSV
 CACHE_DIR = CACHE_DIR or _DEFAULT_CACHE_DIR
 TOPOLOGY_JSON = TOPOLOGY_JSON or (CACHE_DIR.parent / 'topology.json')
 
-# Output NetCDF path for merged 15-min MRMS precipitation.
-OUT_NC = CACHE_DIR / 'mrms_15min.nc'
+# Output NetCDF path for merged 15-min MRMS precipitation. Sits next to
+#   aorc_15min.nc in CACHE_DIR's parent, where merge_15min.py reads it.
+OUT_NC = CACHE_DIR.parent / 'mrms_15min.nc'
 
 
 def parse_args():
@@ -144,7 +145,7 @@ def mrms_extract():
     fresh_start = args.fresh_start
     timestep_min = args.timestep_min
     if timestep_min != 15 and out_nc == OUT_NC:
-        out_nc = CACHE_DIR / f'mrms_{timestep_min}min.nc'
+        out_nc = OUT_NC.with_name(f'mrms_{timestep_min}min.nc')
 
     catchments_master, network, flowpaths, nexus = load_hydrofabric(cache_dir)
     log.info('hydrofabric: %d catchments', len(catchments_master))

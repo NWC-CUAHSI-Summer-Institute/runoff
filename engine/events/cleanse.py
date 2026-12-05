@@ -15,7 +15,8 @@ that a differentiable model cannot fit, without re-extracting any forcing:
    temperature of at least MIN_MEAN_TEMP_C (no snow or frozen-ground
    windows), then the PEAKS_PER_YEAR largest per gauge and water year.
 4. Outputs, all keyed and ordered by the same event_id list:
-   forcing_15min.nc, aorc_hr.nc (warmup aligned by event_id), streamflow.nc,
+   forcing_15min.nc, aorc_hr.nc (warmup aligned by event_id), streamflow.nc
+   (one trace per event at its own gauge, runoff.streamflow_nc),
    events.csv, gauges_check.csv, and cleanse_report.json.
 
 Windows are centered on each event's peak (CENTROID = 'peak' in the forcing
@@ -41,7 +42,6 @@ from runoff import EVENTS_CSV as _DEFAULT_EVENTS_CSV, GAGES_CSV as _DEFAULT_GAGE
 from runoff.basins import AREA_TOL, load_ref_areas
 from runoff.cleanse import (
     STEP,
-    event_traces,
     gauge_area_check,
     load_discharge_grid,
     own_gauge_traces,
@@ -50,6 +50,7 @@ from runoff.cleanse import (
     window_mean_temp,
 )
 from runoff.ragged import load_str_var, subset_events
+from runoff.streamflow_nc import write_event_streamflow
 from runoff.usgs import BAD_QUALIFIERS
 
 log = logging.getLogger('events-cleanse')
@@ -188,54 +189,6 @@ def _read_forcing_meta(forcing_nc: Path) -> tuple[pd.DataFrame, int]:
     return meta, max_steps
 
 
-def _write_streamflow(
-    path: Path,
-    kept: pd.DataFrame,
-    flow: np.ndarray,
-    gauge_cols: list[str],
-    complevel: int,
-) -> None:
-    """Write the dense (event, time_step, gauge) streamflow NetCDF (to_events.py layout)."""
-    n_ev, n_t, n_g = flow.shape
-    epoch = pd.Timestamp('1970-01-01', tz='UTC')
-    ts_start = ((kept['ts_start'] - epoch) / pd.Timedelta(minutes=1)).to_numpy()
-    with netCDF4.Dataset(path, 'w', format='NETCDF4') as nc:
-        nc.createDimension('event', n_ev)
-        nc.createDimension('time_step', n_t)
-        nc.createDimension('gauge', n_g)
-        v = nc.createVariable('event_id', str, ('event',))
-        v.long_name = "event ID (matches forcing_15min.nc)"
-        v[:] = kept['event_id'].to_numpy(dtype=object)
-        for name, vals, desc in (
-            ('ts_start', ts_start, 'start'),
-            ('ts_end', ts_start + (n_t - 1) * 15.0, 'end'),
-        ):
-            v = nc.createVariable(name, 'f8', ('event',))
-            v.units = "minutes since 1970-01-01T00:00:00+00:00"
-            v.long_name = f"{desc} of the 15-min event window"
-            v[:] = vals
-        v = nc.createVariable('gauge_id', str, ('gauge',))
-        v.long_name = "zero-padded 8-digit USGS STAID"
-        v[:] = np.array(gauge_cols, dtype=object)
-        kwargs = {}
-        if complevel > 0:
-            kwargs = {
-                'zlib': True,
-                'complevel': complevel,
-                'chunksizes': (min(n_ev, 16), n_t, min(n_g, 64)),
-            }
-        v = nc.createVariable(
-            'streamflow',
-            'f4',
-            ('event', 'time_step', 'gauge'),
-            fill_value=np.nan,
-            **kwargs,
-        )
-        v.units = 'cfs'
-        v.long_name = "USGS discharge (negative, sentinel, bad-qualifier values masked)"
-        v[:] = flow
-
-
 def cleanse() -> None:
     """Run the event cleansing pipeline."""
     logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
@@ -352,14 +305,19 @@ def cleanse() -> None:
     subset_events(forcing_nc, out / 'forcing_15min.nc', ids, args.complevel)
     subset_events(hr_nc, out / 'aorc_hr.nc', ids, args.complevel)
     gauge_cols = sorted(kept['STAID'].unique())
-    flow = event_traces(
-        pd.DatetimeIndex(kept['ts_start']),
-        max_steps,
-        t0,
-        grid,
-        gauge_cols,
+    epoch = pd.Timestamp('1970-01-01', tz='UTC')
+    ts_start_min = (
+        (pd.to_datetime(kept['ts_start'], utc=True) - epoch) / pd.Timedelta(minutes=1)
+    ).to_numpy()
+    write_event_streamflow(
+        out / 'streamflow.nc',
+        kept['event_id'].to_numpy(dtype=object),
+        kept['STAID'].to_numpy(dtype=object),
+        ts_start_min,
+        ts_start_min + (max_steps - 1) * 15.0,
+        own_gauge_traces(kept, max_steps, t0, grid),
+        complevel=args.complevel,
     )
-    _write_streamflow(out / 'streamflow.nc', kept, flow, gauge_cols, args.complevel)
     kept.drop(columns=['position']).to_csv(out / 'events.csv', index=False)
 
     report.update(
